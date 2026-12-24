@@ -4,7 +4,9 @@
 # - Installs deps: bash jq curl git fzf gum sed awk tar (and age for key vault)
 # - Creates workspace at ~/.aiwb/
 # - Clones/updates repo at ~/.aiwb/aiworkbench/
-# - Installs scripts to ~/.local/bin (or ~/bin fallback) via binpush.sh
+# - Installs aiwb and its libraries to ~/.local/bin (Termux: $PREFIX/bin)
+# - Headless-only install (no TUI, gum optional): pass --headless or set
+#   AIWB_HEADLESS=1, e.g. curl -fsSL <this file> | bash -s -- --headless
 # - Ensures PATH contains install dir for current shell
 # - Idempotent; safe to re-run
 
@@ -27,6 +29,12 @@ DEST_BIN_FALLBACK="${HOME}/bin"
 # python3 is needed for JSON escaping in runner scripts
 NEEDED_CMDS=(bash jq curl git fzf sed tar python3)
 OPT_CMDS=(age)
+
+# A headless-only install (bots, CI) does not need gum
+HEADLESS="${AIWB_HEADLESS:-0}"
+for arg in "$@"; do
+  [[ "$arg" == "--headless" ]] && HEADLESS=1
+done
 
 # Pin a known-good gum if we must fetch manually (used as last resort)
 GUM_VERSION="${AIWB_GUM_VERSION:-0.13.0}"
@@ -189,12 +197,19 @@ if ! have python3 && ! have python; then
   fi
 fi
 
-# Required: gum (TUI — must be installed for AIWB to function)
-msg "Installing gum (required for TUI)…"
-if ! have gum; then
-  fetch_gum_to "$PM" "$DEST_BIN" || { err "gum installation failed. Please install gum manually: https://github.com/charmbracelet/gum"; exit 1; }
+# gum draws the TUI: required for interactive use, optional when headless
+msg "Installing gum (TUI)…"
+if ! have gum && ! fetch_gum_to "$PM" "$DEST_BIN"; then
+  if [[ "$HEADLESS" == "1" ]]; then
+    warn "gum not installed. Headless mode does not need it."
+  else
+    err "gum installation failed. Please install gum manually (https://github.com/charmbracelet/gum), or rerun with --headless for a headless-only install."
+    exit 1
+  fi
 fi
-msg "gum OK ($(command -v gum))"
+if have gum; then
+  msg "gum OK ($(command -v gum))"
+fi
 
 # Optional deps (age for encrypted key vault)
 msg "Ensuring optional dependencies: ${OPT_CMDS[*]}"
@@ -218,21 +233,8 @@ else
   git clone --depth 1 "${REPO_URL}" "${AIWB_REPO_DIR}"
 fi
 
-# Run binpush if present; else fallback copy
-BINPUSH="${AIWB_REPO_DIR}/bin-edit/binpush.sh"
-if [[ -x "$BINPUSH" ]]; then
-  msg "Installing runners via binpush.sh → ${DEST_BIN}"
-  # Make sure binpush itself runs with the local interpreter
-  bash "$BINPUSH" || {
-    warn "binpush failed; falling back to direct copy."
-    cp -f "${AIWB_REPO_DIR}/bin-edit/"*.sh "${DEST_BIN}/" || true
-    chmod +x "${DEST_BIN}/"*.sh 2>/dev/null || true
-  }
-else
-  warn "binpush.sh not found or not executable; copying scripts directly."
-  cp -f "${AIWB_REPO_DIR}/bin-edit/"*.sh "${DEST_BIN}/" || true
-  chmod +x "${DEST_BIN}/"*.sh 2>/dev/null || true
-fi
+# The old helper scripts in bin-edit/ are kept in the repo for reference and are
+# no longer copied onto the PATH; aiwb does not use them
 
 # Install main aiwb script and libraries
 if [[ -f "${AIWB_REPO_DIR}/aiwb" ]]; then
