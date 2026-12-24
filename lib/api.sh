@@ -1382,6 +1382,26 @@ call_ollama() {
 # UNIFIED API CALL
 # ============================================================================
 
+# The API model id for a provider. Gemini and Claude names are accepted with or
+# without the provider prefix ("2.5-flash" or "gemini-2.5-flash"); callers such
+# as Clide pass the full id, older configs hold the short one.
+normalize_model() {
+    local provider="$1" model="$2"
+
+    case "$provider" in
+        gemini|claude)
+            [[ -z "$model" ]] && return 0
+            while [[ "$model" == "${provider}-"* ]]; do
+                model="${model#"${provider}-"}"
+            done
+            echo "${provider}-${model}"
+            ;;
+        *)
+            echo "$model"
+            ;;
+    esac
+}
+
 # Call API based on configured provider
 call_api() {
     local prompt="$1"
@@ -1410,10 +1430,10 @@ call_api() {
 
     case "$provider" in
         gemini)
-            call_gemini "$prompt" "gemini-${model}" "$max_tokens"
+            call_gemini "$prompt" "$(normalize_model gemini "$model")" "$max_tokens"
             ;;
         claude)
-            call_claude "$prompt" "claude-${model}" "$max_tokens"
+            call_claude "$prompt" "$(normalize_model claude "$model")" "$max_tokens"
             ;;
         openai)
             call_openai "$prompt" "$model" "$max_tokens"
@@ -1465,10 +1485,10 @@ call_api_with_images() {
 
     case "$provider" in
         gemini)
-            call_gemini_vision "$prompt" "gemini-${model}" "$max_tokens" 0.2 "${image_files[@]}"
+            call_gemini_vision "$prompt" "$(normalize_model gemini "$model")" "$max_tokens" 0.2 "${image_files[@]}"
             ;;
         claude)
-            call_claude_vision "$prompt" "claude-${model}" "$max_tokens" 0.2 "${image_files[@]}"
+            call_claude_vision "$prompt" "$(normalize_model claude "$model")" "$max_tokens" 0.2 "${image_files[@]}"
             ;;
         openai)
             # TODO: Add OpenAI vision support
