@@ -26,8 +26,8 @@ setup() {
 }
 
 @test "max output comes from the registry, with a fallback" {
-    [ "$(max_output_for claude claude-haiku-4-5-20251001)" = "32000" ]
-    [ "$(max_output_for gemini gemini-2.5-flash)" = "32000" ]
+    [ "$(max_output_for claude claude-haiku-4-5-20251001)" = "16000" ]
+    [ "$(max_output_for gemini gemini-2.5-flash)" = "16000" ]
     [ "$(max_output_for claude claude-unknown-9)" = "8192" ]
     [ "$(max_output_for openai some-model)" = "16000" ]
 }

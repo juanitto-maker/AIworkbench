@@ -325,7 +325,8 @@ valid_key_chars() {
 # key never appears in the process list. The caller removes the file.
 secret_header_file() {
     local file header
-    file="$(aiwb_mktemp)" || return 1
+    # the name is what the cleanup handlers look for
+    file="$(aiwb_mktemp -t "aiwb_curl_hdr_$$_XXXXXX")" || return 1
     chmod 600 "$file"
     for header in "$@"; do
         printf '%s\n' "$header" >> "$file"
@@ -512,6 +513,10 @@ run_cleanup_handlers() {
 }
 
 trap run_cleanup_handlers EXIT TERM
+
+# Key header files left over when a run is cut short (timeout, Ctrl+C).
+# $$ is the main shell even in subshells, so only this run's files match
+add_cleanup_handler 'rm -f "${TMPDIR:-/tmp}"/aiwb_curl_hdr_$$_*'
 
 # ============================================================================
 # CODE DISPLAY UTILITIES

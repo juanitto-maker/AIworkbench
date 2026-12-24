@@ -59,10 +59,10 @@ setup() {
 
 @test "no retired model ids are left in the code paths" {
     cd "${BATS_TEST_DIRNAME}/.."
-    # the one allowed mention is the pattern that migrates old configs
+    # allowed: the pattern that migrates old configs, and price rows
     run bash -c "grep -rnE 'gemini-(1\.5|2\.0)|[^0-9]2\.0-flash|claude-3|3-haiku|3-5-sonnet|gpt-4o|gpt-3\.5|grok-beta|grok-2|-4-20250514' \
         aiwb aiwb_headless lib completions install.sh install-termux.sh scripts/install-termux.sh \
-        | grep -v 'grok-beta|grok-2\*)'"
+        | grep -v 'grok-beta|grok-2\*)' | grep -vE '^lib/models.conf:[0-9]+: +\"\*'"
     [ -z "$output" ]
 }
 
@@ -101,6 +101,8 @@ setup() {
     [ "$(get_pricing gemini gemini-2.5-flash output)" = "2.50" ]
     [ "$(get_pricing claude claude-haiku-4-5-20251001 input)" = "1.00" ]
     [ "$(get_pricing ollama llama3.2:latest input)" = "0" ]
+    [ "$(get_pricing openai gpt-4o-mini-2024-07-18 input)" = "0.15" ]
+    [ "$(get_pricing openai gpt-4.1-mini input)" = "0.40" ]
 }
 
 @test "the key test uses the default model and accepts any text" {

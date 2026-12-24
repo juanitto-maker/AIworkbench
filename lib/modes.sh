@@ -930,7 +930,7 @@ menu_outputs_browser() {
         local basename=$(basename "$file")
         local timestamp=$(stat -f%Sm -t "%Y-%m-%d %H:%M" "$file" 2>/dev/null || stat -c%y "$file" 2>/dev/null | cut -d'.' -f1)
         files+=("$basename ($timestamp)")
-    done < <(find "$output_dir" -name "*.md" ! -name "*.feedback.md" -type f -printf "%T@ %p\n" 2>/dev/null | sort -rn | cut -d' ' -f2- || find "$output_dir" -name "*.md" ! -name "*.feedback.md" -type f 2>/dev/null | sort -r)
+    done < <(find "$output_dir" -name "*.md" ! -name "*.feedback.md" ! -name "*.iter*.md" -type f -printf "%T@ %p\n" 2>/dev/null | sort -rn | cut -d' ' -f2- || find "$output_dir" -name "*.md" ! -name "*.feedback.md" ! -name "*.iter*.md" -type f 2>/dev/null | sort -r)
 
     if [[ ${#files[@]} -eq 0 ]]; then
         info "No output files found"
@@ -980,7 +980,7 @@ menu_view_outputs() {
         local basename=$(basename "$file")
         local timestamp=$(stat -f%Sm -t "%Y-%m-%d %H:%M" "$file" 2>/dev/null || stat -c%y "$file" 2>/dev/null | cut -d'.' -f1)
         files+=("$basename ($timestamp)")
-    done < <(find "$output_dir" -name "*.md" ! -name "*.feedback.md" -type f -printf "%T@ %p\n" 2>/dev/null | sort -rn | cut -d' ' -f2- || find "$output_dir" -name "*.md" ! -name "*.feedback.md" -type f 2>/dev/null | sort -r)
+    done < <(find "$output_dir" -name "*.md" ! -name "*.feedback.md" ! -name "*.iter*.md" -type f -printf "%T@ %p\n" 2>/dev/null | sort -rn | cut -d' ' -f2- || find "$output_dir" -name "*.md" ! -name "*.feedback.md" ! -name "*.iter*.md" -type f 2>/dev/null | sort -r)
 
     if [[ ${#files[@]} -eq 0 ]]; then
         info "No output files found"

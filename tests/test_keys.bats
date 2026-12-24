@@ -61,3 +61,15 @@ setup() {
     grep -q "^x-goog-api-key: not-a-real-gemini-key$" "$FAKE_LOG.headers"
     grep -q "^x-api-key: not-a-real-claude-key$" "$FAKE_LOG.headers"
 }
+
+@test "a header file left by a cut-short run is removed on exit" {
+    export TMPDIR="$BATS_TEST_TMPDIR/tmp"
+    local file
+    file="$(secret_header_file "x-api-key: not-a-real-key")"
+    [ -f "$file" ]
+    [[ "$file" == "$TMPDIR/aiwb_curl_hdr_$$_"* ]]
+
+    run_cleanup_handlers
+
+    [ ! -e "$file" ]
+}

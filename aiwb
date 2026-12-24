@@ -2249,7 +2249,7 @@ cmd_status_overview() {
     echo "Recent Activity:"
     if [[ -d "$workspace/outputs" ]]; then
         local recent
-        recent=$(find "$workspace/outputs" -name "*.md" ! -name "*.feedback.md" -type f 2>/dev/null | sort -r | head -3)
+        recent=$(find "$workspace/outputs" -name "*.md" ! -name "*.feedback.md" ! -name "*.iter*.md" -type f 2>/dev/null | sort -r | head -3)
         if [[ -n "$recent" ]]; then
             echo "$recent" | while read -r file; do
                 local basename=$(basename "$file")
@@ -2596,7 +2596,7 @@ $requirements"
             ensure_dir "$tasks_dir"
             echo "$full_prompt" > "$tasks_dir/${task_name}.prompt.md"
             config_set current_task "$task_name"
-            cmd_refine "$task_name" 3
+            cmd_refine "$task_name"
             rm -f "$tasks_dir/${task_name}.prompt.md"
             ;;
     esac
@@ -2622,7 +2622,7 @@ cmd_improve() {
     output_dir="$workspace/outputs"
 
     local latest
-    latest=$(find "$output_dir" -name "*.md" -type f ! -name "*.feedback.md" 2>/dev/null | sort -r | head -1)
+    latest=$(find "$output_dir" -name "*.md" -type f ! -name "*.feedback.md" ! -name "*.iter*.md" 2>/dev/null | sort -r | head -1)
 
     if [[ -z "$latest" ]]; then
         err "No previous output found to improve"
