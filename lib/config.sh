@@ -217,6 +217,7 @@ load_config() {
 
     if [[ ! -f "$config_file" ]]; then
         debug "Creating new config file"
+        ensure_dir "$(dirname "$config_file")"
         get_default_config > "$config_file"
     fi
 

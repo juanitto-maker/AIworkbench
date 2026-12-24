@@ -95,3 +95,47 @@ sent_count() { cat "$RUN_DIR/sent/count" 2>/dev/null || echo 0; }
     [ "$(cat "$RUN_DIR/out.md")" = "draft 1" ]
     [ "$(cat "$RUN_DIR/out.md.truncated")" = "TRUNCATED" ]
 }
+
+@test "headless sends the --context files, also as a comma-separated list" {
+    echo "alpha-file-content" > "$RUN_DIR/a.txt"
+    echo "beta-file-content" > "$RUN_DIR/b.txt"
+
+    run headless --mode make --prompt "say hi" --model gemini:gemini-2.5-flash \
+        --context "$RUN_DIR/a.txt, $RUN_DIR/b.txt" --output "$RUN_DIR/out.md"
+
+    [ "$status" -eq 0 ]
+    grep -q "alpha-file-content" "$RUN_DIR/sent/body1.json"
+    grep -q "beta-file-content" "$RUN_DIR/sent/body1.json"
+}
+
+@test "headless fails before any call when a context path is missing" {
+    run headless --mode make --prompt "say hi" --context "$RUN_DIR/nope.txt"
+
+    [ "$status" -eq 1 ]
+    [ "$(sent_count)" -eq 0 ]
+}
+
+@test "headless reports a flag without a value instead of looping" {
+    run headless --mode make --prompt
+
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"--prompt needs a value"* ]]
+}
+
+@test "a fresh install runs headless without --model and without errors" {
+    run headless --mode make --prompt "say hi" --output "$RUN_DIR/out.md"
+
+    [ "$status" -eq 0 ]
+    [[ "$output" != *"No such file or directory"* ]]
+    [[ "$(cat "$RUN_DIR/sent/urls")" == *"/models/gemini-2.5-flash:generateContent"* ]]
+}
+
+@test "--model-name and --provider work on their own" {
+    run headless --mode make --prompt "say hi" --model-name 2.5-pro --output "$RUN_DIR/out.md"
+    [ "$status" -eq 0 ]
+    [[ "$(tail -n 1 "$RUN_DIR/sent/urls")" == *"/models/gemini-2.5-pro:generateContent"* ]]
+
+    run headless --mode make --prompt "say hi" --provider gemini --output "$RUN_DIR/out.md"
+    [ "$status" -eq 0 ]
+    [[ "$(tail -n 1 "$RUN_DIR/sent/urls")" == *"/models/gemini-2.5-flash:generateContent"* ]]
+}

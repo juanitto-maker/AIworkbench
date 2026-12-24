@@ -3256,6 +3256,15 @@ cmd_headless() {
 
     # Parse flags
     while [[ $# -gt 0 ]]; do
+        # every known flag takes a value; without one "shift 2" never advances
+        case "$1" in
+            --mode|--prompt|--instruct|--model|--provider|--model-name|--verifier|--iterations|--check-instruct|--context|--output|--timeout)
+                if [[ $# -lt 2 ]]; then
+                    err "headless: $1 needs a value"
+                    return 1
+                fi
+                ;;
+        esac
         case "$1" in
             --mode)       mode="$2";          shift 2 ;;
             --prompt)     prompt="$2";        shift 2 ;;
@@ -3308,12 +3317,26 @@ cmd_headless() {
 
     [[ -n "$provider" ]]       && MODE_MODEL_PROVIDER="$provider"
     [[ -n "$model_name" ]]     && MODE_MODEL_NAME="$model_name"
-    # --model is shorthand for provider/name in "provider:name" form
-    if [[ -n "$model" && "$model" == *:* ]]; then
-        MODE_MODEL_PROVIDER="${model%%:*}"
-        MODE_MODEL_NAME="${model##*:}"
-    elif [[ -n "$model" ]]; then
-        MODE_MODEL_NAME="$model"
+    # --model is shorthand for provider/name in "provider:name" form. The name
+    # may hold a colon itself (ollama tags such as llama3.2:latest)
+    case "$model" in
+        "") ;;
+        gemini:*|claude:*|openai:*|groq:*|xai:*|ollama:*)
+            MODE_MODEL_PROVIDER="${model%%:*}"
+            MODE_MODEL_NAME="${model#*:}"
+            ;;
+        *) MODE_MODEL_NAME="$model" ;;
+    esac
+
+    # Only one half given: take the other from the config
+    if [[ -n "$MODE_MODEL_NAME" && -z "$MODE_MODEL_PROVIDER" ]]; then
+        MODE_MODEL_PROVIDER="$(config_get model_provider gemini)"
+    elif [[ -n "$MODE_MODEL_PROVIDER" && -z "$MODE_MODEL_NAME" ]]; then
+        if [[ "$MODE_MODEL_PROVIDER" == "$(config_get model_provider)" ]]; then
+            MODE_MODEL_NAME="$(config_get model_name)"
+        else
+            MODE_MODEL_NAME="$(get_default_model "$MODE_MODEL_PROVIDER")"
+        fi
     fi
 
     if [[ -n "$prompt" ]]; then
@@ -3337,14 +3360,28 @@ cmd_headless() {
     fi
     set_verifier_from_spec "$verifier"
 
-    # Add context file/dir to uploads if provided
+    # Add context files/dirs to uploads: one path, or a comma-separated list.
+    # Fail before any paid call if one cannot be used
     if [[ -n "$context" ]]; then
+        local context_items=() item
         if [[ -e "$context" ]]; then
-            mode_add_file "$context"
+            context_items=("$context")
         else
-            err "headless: context path not found: $context"
-            return 1
+            IFS=',' read -r -a context_items <<< "$context"
         fi
+        for item in "${context_items[@]}"; do
+            item="${item#"${item%%[![:space:]]*}"}"
+            item="${item%"${item##*[![:space:]]}"}"
+            [[ -z "$item" ]] && continue
+            if [[ ! -e "$item" ]]; then
+                err "headless: context path not found: $item"
+                return 1
+            fi
+            if ! add_to_context "$item"; then
+                err "headless: context path cannot be used: $item"
+                return 1
+            fi
+        done
     fi
 
     # --- Start watchdog timer for headless timeout ---
