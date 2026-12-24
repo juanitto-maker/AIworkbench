@@ -13,10 +13,12 @@
 #   --mode        make|tweak|debug  (required)
 #   --prompt      inline prompt text
 #   --instruct    path to instruction file (alternative to --prompt)
-#   --model       provider:name  e.g. gemini:gemini-2.0-flash-exp
+#   --model       provider:name  e.g. gemini:gemini-2.5-flash
 #   --provider    model provider name
 #   --model-name  model name
-#   --verifier    provider:name for verification step
+#   --verifier    reviewer: auto | provider | provider:name | none (default)
+#   --iterations  verify-and-refine rounds with a reviewer (default 2, 0 = no
+#                 verification). Each failed round costs one more generation.
 #   --check-instruct  path to check instruction file
 #   --context     path to context file or directory
 #   --output      copy output to this file path
