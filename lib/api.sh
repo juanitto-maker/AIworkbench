@@ -286,6 +286,31 @@ estimate_file_tokens() {
 # API CALLS - GEMINI
 # ============================================================================
 
+# The most output tokens to ask a model for (lib/models.conf)
+max_output_for() {
+    local provider="$1" model="$2"
+    local table="AIWB_MAX_OUTPUT_${provider//[^a-z]/}[@]"
+    local entry pattern tokens
+    for entry in "${!table}"; do
+        read -r pattern tokens <<< "$entry"
+        if [[ "$model" == $pattern ]]; then
+            echo "$tokens"
+            return 0
+        fi
+    done
+    echo "$AIWB_MAX_TOKENS_DEFAULT"
+}
+
+# An answer that stopped at the token limit is incomplete. Say so, and leave a
+# note for the caller (calls run in subshells, so a file, not a variable)
+note_truncation() {
+    local provider="$1" model="$2"
+    warn "The answer from $model was cut off at the output token limit: it is INCOMPLETE"
+    if [[ -n "${AIWB_TRUNCATION_FILE:-}" ]]; then
+        printf '%s %s\n' "$provider" "$model" >> "$AIWB_TRUNCATION_FILE"
+    fi
+}
+
 call_gemini() {
     local prompt="$1"
     local model="${2:-$(get_default_model gemini)}"
@@ -389,7 +414,7 @@ call_gemini() {
 
     # Extract text from response
     local text
-    text=$(echo "$response" | jq -r '.candidates[0].content.parts[0].text // empty' 2>/dev/null)
+    text=$(echo "$response" | jq -r '[.candidates[0].content.parts[]? | select(.thought != true) | .text // empty] | join("")' 2>/dev/null)
 
     if [[ -z "$text" ]]; then
         # Check finish reason before treating as error
@@ -399,7 +424,7 @@ call_gemini() {
         # If finish reason is STOP but no text, try alternative extraction paths
         if [[ "$finish_reason" == "STOP" ]]; then
             # Try extracting all parts text (some responses might have multiple parts)
-            text=$(echo "$response" | jq -r '[.candidates[0].content.parts[]? | select(.text != null) | .text] | join("\n")' 2>/dev/null)
+            text=$(echo "$response" | jq -r '[.candidates[0].content.parts[]? | select(.text != null) | .text] | join("")' 2>/dev/null)
         fi
 
         # If still empty, check for actual API error
@@ -431,6 +456,10 @@ call_gemini() {
                 return 1
             fi
         fi
+    fi
+
+    if [[ "$(echo "$response" | jq -r '.candidates[0].finishReason // ""' 2>/dev/null)" == "MAX_TOKENS" ]]; then
+        note_truncation gemini "$model"
     fi
 
     echo "$text"
@@ -553,7 +582,7 @@ call_gemini_vision() {
     fi
 
     local text
-    text=$(echo "$response" | jq -r '.candidates[0].content.parts[0].text // empty' 2>/dev/null)
+    text=$(echo "$response" | jq -r '[.candidates[0].content.parts[]? | select(.thought != true) | .text // empty] | join("")' 2>/dev/null)
 
     if [[ -z "$text" ]]; then
         # Check finish reason before treating as error
@@ -563,7 +592,7 @@ call_gemini_vision() {
         # If finish reason is STOP but no text, try alternative extraction paths
         if [[ "$finish_reason" == "STOP" ]]; then
             # Try extracting all parts text (some responses might have multiple parts)
-            text=$(echo "$response" | jq -r '[.candidates[0].content.parts[]? | select(.text != null) | .text] | join("\n")' 2>/dev/null)
+            text=$(echo "$response" | jq -r '[.candidates[0].content.parts[]? | select(.text != null) | .text] | join("")' 2>/dev/null)
         fi
 
         # If still empty, check for actual API error
@@ -597,6 +626,10 @@ call_gemini_vision() {
         fi
     fi
 
+    if [[ "$(echo "$response" | jq -r '.candidates[0].finishReason // ""' 2>/dev/null)" == "MAX_TOKENS" ]]; then
+        note_truncation gemini "$model"
+    fi
+
     echo "$text"
 }
 
@@ -607,7 +640,7 @@ call_gemini_vision() {
 call_claude() {
     local prompt="$1"
     local model="${2:-$(get_default_model claude)}"
-    local max_tokens="${3:-4096}"  # Claude 3 Haiku max is 4096
+    local max_tokens="${3:-$(max_output_for claude "$model")}"
     local temperature="${4:-$AIWB_TEMPERATURE_DEFAULT}"
 
     local api_key
@@ -696,7 +729,7 @@ call_claude() {
 
     # Extract text from response
     local text
-    text=$(echo "$response" | jq -r '.content[0].text // empty' 2>/dev/null)
+    text=$(echo "$response" | jq -r '[.content[]? | select(.type == "text" or .type == null) | .text // empty] | join("")' 2>/dev/null)
 
     if [[ -z "$text" ]]; then
         # Try extracting from all content blocks
@@ -720,6 +753,10 @@ call_claude() {
         fi
     fi
 
+    if [[ "$(echo "$response" | jq -r '.stop_reason // ""' 2>/dev/null)" == "max_tokens" ]]; then
+        note_truncation claude "$model"
+    fi
+
     echo "$text"
 }
 
@@ -727,7 +764,7 @@ call_claude() {
 call_claude_vision() {
     local prompt="$1"
     local model="${2:-$(get_default_model claude)}"
-    local max_tokens="${3:-4096}"
+    local max_tokens="${3:-$(max_output_for claude "$model")}"
     local temperature="${4:-$AIWB_TEMPERATURE_DEFAULT}"
     shift 4
     local image_files=("$@")  # Remaining args are image file paths
@@ -828,7 +865,7 @@ call_claude_vision() {
     fi
 
     local text
-    text=$(echo "$response" | jq -r '.content[0].text // empty' 2>/dev/null)
+    text=$(echo "$response" | jq -r '[.content[]? | select(.type == "text" or .type == null) | .text // empty] | join("")' 2>/dev/null)
 
     if [[ -z "$text" ]]; then
         # Try extracting from all content blocks
@@ -850,6 +887,10 @@ call_claude_vision() {
                 return 1
             fi
         fi
+    fi
+
+    if [[ "$(echo "$response" | jq -r '.stop_reason // ""' 2>/dev/null)" == "max_tokens" ]]; then
+        note_truncation claude "$model"
     fi
 
     echo "$text"
@@ -995,6 +1036,10 @@ Models AIWB offers for OpenAI: $(get_available_models openai)"
         fi
     fi
 
+    if [[ "$(echo "$response" | jq -r '.choices[0].finish_reason // ""' 2>/dev/null)" == "length" ]]; then
+        note_truncation openai "$model"
+    fi
+
     echo "$text"
 }
 
@@ -1131,6 +1176,10 @@ call_groq() {
         fi
     fi
 
+    if [[ "$(echo "$response" | jq -r '.choices[0].finish_reason // ""' 2>/dev/null)" == "length" ]]; then
+        note_truncation groq "$model"
+    fi
+
     echo "$text"
 }
 
@@ -1265,6 +1314,10 @@ call_xai() {
                 return 1
             fi
         fi
+    fi
+
+    if [[ "$(echo "$response" | jq -r '.choices[0].finish_reason // ""' 2>/dev/null)" == "length" ]]; then
+        note_truncation xai "$model"
     fi
 
     echo "$text"
@@ -1413,21 +1466,9 @@ call_api() {
     local model="${3:-$(config_get model_name)}"
     local max_tokens="${4:-}"
 
-    # Set appropriate max_tokens based on provider/model if not specified
+    # Unless the caller asked for less, the model's own limit (lib/models.conf)
     if [[ -z "$max_tokens" ]]; then
-        case "$provider" in
-            claude)
-                # Claude 3 Haiku has 4096 max, Sonnet/Opus have 8192
-                if [[ "$model" == *"haiku"* ]]; then
-                    max_tokens=4096
-                else
-                    max_tokens=8192
-                fi
-                ;;
-            *)
-                max_tokens=$AIWB_MAX_TOKENS_DEFAULT
-                ;;
-        esac
+        max_tokens="$(max_output_for "$provider" "$(normalize_model "$provider" "$model")")"
     fi
 
     debug "Calling $provider API with model $model (max_tokens: $max_tokens)"
@@ -1468,21 +1509,9 @@ call_api_with_images() {
     shift 4
     local image_files=("$@")
 
-    # Set appropriate max_tokens based on provider/model if not specified
+    # Unless the caller asked for less, the model's own limit (lib/models.conf)
     if [[ -z "$max_tokens" ]]; then
-        case "$provider" in
-            claude)
-                # Claude 3 Haiku has 4096 max, Sonnet/Opus have 8192
-                if [[ "$model" == *"haiku"* ]]; then
-                    max_tokens=4096
-                else
-                    max_tokens=8192
-                fi
-                ;;
-            *)
-                max_tokens=$AIWB_MAX_TOKENS_DEFAULT
-                ;;
-        esac
+        max_tokens="$(max_output_for "$provider" "$(normalize_model "$provider" "$model")")"
     fi
 
     debug "Calling $provider API with vision support, model $model (max_tokens: $max_tokens, images: ${#image_files[@]})"

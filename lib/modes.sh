@@ -1122,6 +1122,27 @@ build_revision_prompt() {
         "Fix the problems the reviewer found. Return the complete corrected output, not a diff."
 }
 
+# Cut-off answers: truncation_reset starts watching, truncation_seen tells
+# whether a call since then stopped at the token limit
+truncation_reset() {
+    [[ -z "${AIWB_TRUNCATION_FILE:-}" ]] && AIWB_TRUNCATION_FILE="$(aiwb_mktemp)"
+    export AIWB_TRUNCATION_FILE
+    : > "$AIWB_TRUNCATION_FILE"
+}
+
+truncation_seen() {
+    [[ -n "${AIWB_TRUNCATION_FILE:-}" && -s "$AIWB_TRUNCATION_FILE" ]]
+}
+
+# The sidecar "<output>.truncated" exists exactly when the output is incomplete
+mark_truncation() {
+    if [[ "$2" == "true" ]]; then
+        printf 'TRUNCATED\n' > "$1.truncated"
+    else
+        rm -f "$1.truncated"
+    fi
+}
+
 # True when another call of about $1 seconds still fits before the headless
 # deadline. Always true without a deadline (interactive use).
 refine_time_left() {
@@ -1225,6 +1246,7 @@ refine_loop() {
 
         msg "Verdict: FAIL - revising with $gen_provider ($gen_model)..."
         revision_prompt=$(build_revision_prompt "$task" "$draft" "$feedback")
+        truncation_reset
         started=$SECONDS
         if [[ ${#images[@]} -gt 0 ]]; then
             revised=$(call_api_with_images "$revision_prompt" "$gen_provider" "$gen_model" "" "${images[@]}")
@@ -1242,8 +1264,19 @@ refine_loop() {
             break
         fi
 
+        if truncation_seen && [[ ! -f "$output_file.truncated" ]]; then
+            printf '%s\n' "$revised" > "${stem}.iter$((round + 1)).cut.md"
+            warn "The revision was cut off - keeping the complete draft (cut revision: ${stem}.iter$((round + 1)).cut.md)"
+            break
+        fi
+
         draft="$revised"
         printf '%s\n' "$draft" > "$output_file"
+        if truncation_seen; then
+            mark_truncation "$output_file" true
+        else
+            mark_truncation "$output_file" false
+        fi
         REFINE_REVISIONS=$((REFINE_REVISIONS + 1))
         unreviewed=true
         REFINE_GEN_COST=$(refine_add_cost "$REFINE_GEN_COST" "$gen_provider" "$gen_model" "$revision_prompt" "$revised")
@@ -1393,6 +1426,7 @@ mode_run() {
     local gen_exit=0
     local gen_started=$SECONDS
     MODE_LAST_OUTPUT_FILE=""
+    truncation_reset
 
     # Check if swarm mode should be used
     if [[ "$SWARM_ENABLED" = "true" ]]; then
@@ -1486,6 +1520,10 @@ mode_run() {
     MODE_LAST_GEN_SECONDS=$((SECONDS - gen_started))
 
     success "Output saved to: $output_file"
+    if truncation_seen; then
+        mark_truncation "$output_file" true
+        warn "This output is incomplete (marker: $output_file.truncated)"
+    fi
 
     # Show preview
     echo ""
@@ -1656,3 +1694,4 @@ export -f get_instruction_display get_model_display get_uploads_display get_chec
 export -f build_prompt_with_context get_context_images clear_all_mode_state
 export -f resolve_auto_verifier set_verifier_from_spec build_verify_prompt verdict_of
 export -f build_revision_prompt refine_time_left refine_add_cost refine_loop
+export -f truncation_reset truncation_seen mark_truncation

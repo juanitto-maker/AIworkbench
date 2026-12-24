@@ -165,3 +165,21 @@ run_loop() { # rounds
     has_api_key() { [[ "$1" == "openai" ]]; }
     [ "$(resolve_auto_verifier openai)" = "openai" ]
 }
+
+@test "a cut revision does not replace a complete draft" {
+    VERDICTS=(FAIL PASS)
+    call_api() {
+        if [[ "$1" == *'exactly "VERDICT: PASS"'* ]]; then
+            printf 'comment\nVERDICT: FAIL\n'
+        else
+            echo "claude cut-model" >> "$AIWB_TRUNCATION_FILE"
+            echo "half a dra"
+        fi
+    }
+
+    run_loop 2 > /dev/null 2>&1
+
+    [ "$(cat "$OUT")" = "first draft" ]
+    [ "$(cat "${OUT%.md}.iter2.cut.md")" = "half a dra" ]
+    [ ! -f "$OUT.truncated" ]
+}

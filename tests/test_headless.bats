@@ -26,7 +26,9 @@ echo "${url%%\?*}" >> "$SENT/urls"
 [[ "$data" == @* ]] && cp "${data#@}" "$SENT/body$n.json"
 text="draft $n"
 grep -q 'VERDICT: PASS' "$SENT/body$n.json" 2>/dev/null && text='fine\nVERDICT: PASS'
-printf '{"candidates":[{"content":{"parts":[{"text":"%s"}]},"finishReason":"STOP"}]}' "$text" > "${out:-/dev/stdout}"
+reason=STOP
+grep -q 'cut me off' "$SENT/body$n.json" 2>/dev/null && reason=MAX_TOKENS
+printf '{"candidates":[{"content":{"parts":[{"text":"%s"}]},"finishReason":"%s"}]}' "$text" "$reason" > "${out:-/dev/stdout}"
 EOF
     chmod +x "$RUN_DIR/bin/curl"
 }
@@ -83,4 +85,13 @@ sent_count() { cat "$RUN_DIR/sent/count" 2>/dev/null || echo 0; }
 
     [ "$status" -eq 0 ]
     [ $((SECONDS - started)) -lt 30 ]
+}
+
+@test "headless exits 3 and marks an output that was cut off" {
+    run headless --mode make --prompt "cut me off" --model gemini:gemini-2.5-flash \
+        --output "$RUN_DIR/out.md"
+
+    [ "$status" -eq 3 ]
+    [ "$(cat "$RUN_DIR/out.md")" = "draft 1" ]
+    [ "$(cat "$RUN_DIR/out.md.truncated")" = "TRUNCATED" ]
 }

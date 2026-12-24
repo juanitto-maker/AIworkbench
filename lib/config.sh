@@ -55,6 +55,7 @@ readonly AIWB_HTTP_ERROR_THRESHOLD=400      # HTTP status code threshold for err
 readonly AIWB_EXIT_SUCCESS=0                # Successful execution
 readonly AIWB_EXIT_ERROR=1                  # General error
 readonly AIWB_EXIT_USAGE=2                  # Usage/syntax error
+readonly AIWB_EXIT_TRUNCATED=3              # Headless: output was cut off at the token limit
 readonly AIWB_EXIT_SIGINT=130               # Exit code for SIGINT (Ctrl+C)
 
 # ============================================================================

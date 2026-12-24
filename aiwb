@@ -1244,6 +1244,7 @@ cmd_generate() {
     local gen_rc=0
     local gen_started=$SECONDS
     MODE_LAST_OUTPUT_FILE=""
+    truncation_reset
     # Use vision API if we have images
     if [[ ${#context_images[@]} -gt 0 ]]; then
         output=$(call_api_with_images "$final_prompt" "$provider" "$model" "" "${context_images[@]}") || gen_rc=$?
@@ -1267,6 +1268,10 @@ cmd_generate() {
     MODE_LAST_GEN_SECONDS=$((SECONDS - gen_started))
 
     success "Generated content saved to: $output_file"
+    if truncation_seen; then
+        mark_truncation "$output_file" true
+        warn "This output is incomplete (marker: $output_file.truncated)"
+    fi
 
     # Show preview
     echo ""
@@ -3380,14 +3385,27 @@ cmd_headless() {
         wait "$_watchdog_pid" 2>/dev/null || true
     fi
 
+    local truncated=false
+    [[ -n "${MODE_LAST_OUTPUT_FILE:-}" && -f "$MODE_LAST_OUTPUT_FILE.truncated" ]] && truncated=true
+
     # Copy output to --output path if requested.
     # Always attempt this — even if mode_run failed (e.g. verifier timed out),
     # the generator output may already be saved. Partial success > no output.
     if [[ -n "$output" ]]; then
         if ! _headless_copy_output "$output"; then
             [[ $run_exit -eq 0 ]] && run_exit=1
+        elif [[ "$truncated" == "true" ]]; then
+            mark_truncation "$output" true
+        else
+            mark_truncation "$output" false
         fi
     fi
+
+    if [[ "$truncated" == "true" && $run_exit -eq 0 ]]; then
+        warn "headless: the output is incomplete (cut off at the token limit)"
+        run_exit=$AIWB_EXIT_TRUNCATED
+    fi
+    [[ -n "${AIWB_TRUNCATION_FILE:-}" ]] && rm -f "$AIWB_TRUNCATION_FILE"
 
     return $run_exit
 }
