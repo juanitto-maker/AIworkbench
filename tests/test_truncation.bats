@@ -67,3 +67,23 @@ setup() {
     [ "$answer" = "ab" ]
     [ ! -s "$AIWB_TRUNCATION_FILE" ]
 }
+
+@test "a cut-off edit is not written over the file" {
+    source "${BATS_TEST_DIRNAME}/../lib/modes.sh"
+    source "${BATS_TEST_DIRNAME}/../lib/editor.sh"
+    cd "$BATS_TEST_TMPDIR"
+    echo "the whole file" > notes.txt
+    call_api() {
+        note_truncation claude claude-haiku-4-5-20251001
+        echo "half a"
+    }
+    apply_changes() { echo "$2" > "$1"; }
+    ui_blink() { :; }
+    ui_clear_line() { :; }
+    is_repo_mode() { return 1; }
+
+    run edit_file_with_ai "$BATS_TEST_TMPDIR/notes.txt" "shorten" claude m
+
+    [ "$status" -eq 1 ]
+    [ "$(cat notes.txt)" = "the whole file" ]
+}
