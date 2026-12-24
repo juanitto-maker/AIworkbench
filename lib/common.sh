@@ -289,6 +289,50 @@ aiwb_mktemp() {
     mktemp "$@"
 }
 
+# ============================================================================
+# KEYS
+# ============================================================================
+
+# Read KEY=VALUE lines from the key file. The file is data: it is never run as
+# shell code, so a pasted $(...) or a stray quote stays plain text.
+load_env_file() {
+    local _file="${1:-}" _line _name _value _exported
+    [[ -f "$_file" ]] || return 0
+    while IFS= read -r _line || [[ -n "$_line" ]]; do
+        _line="${_line%$'\r'}"
+        [[ "$_line" =~ ^[[:space:]]*(export[[:space:]]+)?([A-Za-z_][A-Za-z0-9_]*)=(.*)$ ]] || continue
+        _exported="${BASH_REMATCH[1]}"
+        _name="${BASH_REMATCH[2]}"
+        _value="${BASH_REMATCH[3]}"
+        case "$_value" in
+            \"*) _value="${_value#\"}"; _value="${_value%%\"*}" ;;
+            \'*) _value="${_value#\'}"; _value="${_value%%\'*}" ;;
+            *) _value="${_value%%[[:space:]]*}" ;;
+        esac
+        printf -v "$_name" '%s' "$_value"
+        [[ -n "$_exported" ]] && export "$_name"
+    done < "$_file"
+    return 0
+}
+
+# Keys and tokens are letters, digits and a few separators: anything else is a
+# paste accident (or an attempt to smuggle shell code into the key file)
+valid_key_chars() {
+    [[ "$1" =~ ^[A-Za-z0-9._~+/=:-]+$ ]]
+}
+
+# Write secret request headers to a private file for curl's "-H @file", so a
+# key never appears in the process list. The caller removes the file.
+secret_header_file() {
+    local file header
+    file="$(aiwb_mktemp)" || return 1
+    chmod 600 "$file"
+    for header in "$@"; do
+        printf '%s\n' "$header" >> "$file"
+    done
+    echo "$file"
+}
+
 # Get the platform-appropriate temp directory path
 get_tmp_dir() {
     local tmp="${TMPDIR:-/tmp}"

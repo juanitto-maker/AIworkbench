@@ -45,7 +45,7 @@ swarm_init() {
     local env_file
     env_file="$(get_env_file)"
     if [[ -f "$env_file" ]]; then
-        source "$env_file"
+        load_env_file "$env_file"
         # Export all API keys so background workers can access them
         [[ -n "${GEMINI_API_KEY:-}" ]] && export GEMINI_API_KEY
         [[ -n "${ANTHROPIC_API_KEY:-}" ]] && export ANTHROPIC_API_KEY

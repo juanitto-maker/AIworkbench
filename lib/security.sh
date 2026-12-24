@@ -15,9 +15,14 @@ set_api_key() {
     local env_file
     env_file="$(get_env_file)"
 
-    # Validate key format (basic check)
+    # Validate key format (basic check); pasted keys often carry a space or newline
+    key="${key//[$'\t\r\n ']/}"
     if [[ -z "$key" ]]; then
         err "API key cannot be empty"
+        return 1
+    fi
+    if ! valid_key_chars "$key"; then
+        err "That does not look like an API key (unexpected characters), not saved"
         return 1
     fi
 
@@ -108,7 +113,7 @@ setup_keys_interactive() {
     # Check which keys are already set
     local env_file
     env_file="$(get_env_file)"
-    [[ -f "$env_file" ]] && source "$env_file"
+    [[ -f "$env_file" ]] && load_env_file "$env_file"
 
     local choice
 
@@ -259,7 +264,7 @@ decrypt_keys() {
     if [[ $? -eq 0 ]]; then
         chmod 600 "$env_file"
         success "Keys decrypted successfully"
-        source "$env_file"
+        load_env_file "$env_file"
     else
         err "Decryption failed. Wrong passphrase?"
         rm -f "$env_file"
@@ -357,7 +362,7 @@ load_keys() {
 
     # If plaintext exists, use it
     if [[ -f "$env_file" ]]; then
-        source "$env_file"
+        load_env_file "$env_file"
         return 0
     fi
 

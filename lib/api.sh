@@ -134,7 +134,7 @@ get_api_key() {
 
     # Source env file if exists (overrides environment)
     if [[ -f "$env_file" ]]; then
-        source "$env_file"
+        load_env_file "$env_file"
     fi
 
     # Get key based on provider (checks both file-sourced and environment variables)
@@ -321,7 +321,7 @@ call_gemini() {
     api_key="$(get_api_key gemini)"
     [[ -z "$api_key" ]] && { err "GEMINI_API_KEY not set"; return 1; }
 
-    local url="https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${api_key}"
+    local url="https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent"
 
     # Handle large prompts by using a temp file instead of command-line args
     local request_body
@@ -355,12 +355,16 @@ call_gemini() {
     echo "$request_body" > "$request_file"
 
     # Use curl with proper output/error separation and make it interruptible
+    local header_file
+    header_file="$(secret_header_file "x-goog-api-key: $api_key")"
+
     set +e  # Temporarily disable exit on error
     curl -fsS \
         --max-time $AIWB_API_TIMEOUT \
         --connect-timeout $AIWB_API_CONNECT_TIMEOUT \
         --no-buffer \
         -H "Content-Type: application/json" \
+        -H @"$header_file" \
         -X POST "$url" \
         -d @"$request_file" \
         -o "$curl_output" \
@@ -374,7 +378,7 @@ call_gemini() {
 
     # Check if interrupted (exit code 130 is SIGINT)
     if [[ $exit_code -eq $AIWB_EXIT_SIGINT ]]; then
-        rm -f "$curl_error" "$curl_output" "$request_file"
+        rm -f "$curl_error" "$curl_output" "$request_file" "$header_file"
         echo "" >&2
         err "Request interrupted by user"
         return 130
@@ -395,13 +399,13 @@ call_gemini() {
             error_code="$exit_code"
         fi
 
-        rm -f "$curl_error" "$curl_output" "$request_file"
+        rm -f "$curl_error" "$curl_output" "$request_file" "$header_file"
         display_api_error "Gemini" "$error_msg" "$response_data" "$model" "$error_code"
         return 1
     fi
 
     response=$(cat "$curl_output" 2>/dev/null || echo "")
-    rm -f "$curl_error" "$curl_output" "$request_file"
+    rm -f "$curl_error" "$curl_output" "$request_file" "$header_file"
 
     # Check for API errors in response
     if echo "$response" | jq -e '.error' >/dev/null 2>&1; then
@@ -488,7 +492,7 @@ call_gemini_vision() {
     api_key="$(get_api_key gemini)"
     [[ -z "$api_key" ]] && { err "GEMINI_API_KEY not set"; return 1; }
 
-    local url="https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${api_key}"
+    local url="https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent"
 
     # Build parts array with text and images
     local parts_json="["
@@ -529,12 +533,16 @@ call_gemini_vision() {
     # Write request body to file to avoid ARG_MAX limits
     echo "$request_body" > "$request_file"
 
+    local header_file
+    header_file="$(secret_header_file "x-goog-api-key: $api_key")"
+
     set +e
     curl -fsS \
         --max-time $AIWB_API_TIMEOUT \
         --connect-timeout $AIWB_API_CONNECT_TIMEOUT \
         --no-buffer \
         -H "Content-Type: application/json" \
+        -H @"$header_file" \
         -X POST "$url" \
         -d @"$request_file" \
         -o "$curl_output" \
@@ -546,7 +554,7 @@ call_gemini_vision() {
     set -e
 
     if [[ $exit_code -eq $AIWB_EXIT_SIGINT ]]; then
-        rm -f "$curl_error" "$curl_output" "$request_file"
+        rm -f "$curl_error" "$curl_output" "$request_file" "$header_file"
         echo "" >&2
         err "Request interrupted by user"
         return 130
@@ -565,13 +573,13 @@ call_gemini_vision() {
             error_code="$exit_code"
         fi
 
-        rm -f "$curl_error" "$curl_output" "$request_file"
+        rm -f "$curl_error" "$curl_output" "$request_file" "$header_file"
         display_api_error "Gemini Vision" "$error_msg" "$response_data" "$model" "$error_code"
         return 1
     fi
 
     response=$(cat "$curl_output" 2>/dev/null || echo "")
-    rm -f "$curl_error" "$curl_output" "$request_file"
+    rm -f "$curl_error" "$curl_output" "$request_file" "$header_file"
 
     if echo "$response" | jq -e '.error' >/dev/null 2>&1; then
         local api_error_msg api_error_code
@@ -677,12 +685,15 @@ call_claude() {
     echo "$request_body" > "$request_file"
 
     # Use curl with proper output/error separation and make it interruptible
+    local header_file
+    header_file="$(secret_header_file "x-api-key: $api_key")"
+
     set +e  # Temporarily disable exit on error
     curl -sS "$url" \
         --max-time $AIWB_API_TIMEOUT \
         --connect-timeout $AIWB_API_CONNECT_TIMEOUT \
         --no-buffer \
-        -H "x-api-key: $api_key" \
+        -H @"$header_file" \
         -H "anthropic-version: 2023-06-01" \
         -H "content-type: application/json" \
         -d @"$request_file" \
@@ -697,7 +708,7 @@ call_claude() {
 
     # Check if interrupted (exit code 130 is SIGINT)
     if [[ $exit_code -eq $AIWB_EXIT_SIGINT ]]; then
-        rm -f "$curl_error" "$curl_output" "$request_file"
+        rm -f "$curl_error" "$curl_output" "$request_file" "$header_file"
         echo "" >&2
         err "Request interrupted by user"
         return 130
@@ -708,13 +719,13 @@ call_claude() {
         local error_msg
         error_msg=$(cat "$curl_error" 2>/dev/null || echo "Curl failed with exit code $exit_code")
         local response_data=$(cat "$curl_output" 2>/dev/null || echo "")
-        rm -f "$curl_error" "$curl_output" "$request_file"
+        rm -f "$curl_error" "$curl_output" "$request_file" "$header_file"
         display_api_error "Claude" "$error_msg" "$response_data" "$model" "$exit_code"
         return 1
     fi
 
     response=$(cat "$curl_output" 2>/dev/null || echo "")
-    rm -f "$curl_error" "$curl_output" "$request_file"
+    rm -f "$curl_error" "$curl_output" "$request_file" "$header_file"
 
     # Check for API errors in response
     if echo "$response" | jq -e '.error' >/dev/null 2>&1; then
@@ -818,12 +829,15 @@ call_claude_vision() {
     # Write request body to file to avoid ARG_MAX limits
     echo "$request_body" > "$request_file"
 
+    local header_file
+    header_file="$(secret_header_file "x-api-key: $api_key")"
+
     set +e
     curl -sS "$url" \
         --max-time $AIWB_API_TIMEOUT \
         --connect-timeout $AIWB_API_CONNECT_TIMEOUT \
         --no-buffer \
-        -H "x-api-key: $api_key" \
+        -H @"$header_file" \
         -H "anthropic-version: 2023-06-01" \
         -H "content-type: application/json" \
         -d @"$request_file" \
@@ -836,7 +850,7 @@ call_claude_vision() {
     set -e
 
     if [[ $exit_code -eq $AIWB_EXIT_SIGINT ]]; then
-        rm -f "$curl_error" "$curl_output" "$request_file"
+        rm -f "$curl_error" "$curl_output" "$request_file" "$header_file"
         echo "" >&2
         err "Request interrupted by user"
         return 130
@@ -846,13 +860,13 @@ call_claude_vision() {
         local error_msg
         error_msg=$(cat "$curl_error" 2>/dev/null || echo "Curl failed with exit code $exit_code")
         local response_data=$(cat "$curl_output" 2>/dev/null || echo "")
-        rm -f "$curl_error" "$curl_output" "$request_file"
+        rm -f "$curl_error" "$curl_output" "$request_file" "$header_file"
         display_api_error "Claude Vision" "$error_msg" "$response_data" "$model" "$exit_code"
         return 1
     fi
 
     response=$(cat "$curl_output" 2>/dev/null || echo "")
-    rm -f "$curl_error" "$curl_output" "$request_file"
+    rm -f "$curl_error" "$curl_output" "$request_file" "$header_file"
 
     if echo "$response" | jq -e '.error' >/dev/null 2>&1; then
         local api_error_type api_error_msg api_error_code
@@ -940,12 +954,15 @@ call_openai() {
     echo "$request_body" > "$request_file"
 
     # Use curl with proper output/error separation and make it interruptible
+    local header_file
+    header_file="$(secret_header_file "Authorization: Bearer $api_key")"
+
     set +e  # Temporarily disable exit on error
     curl -fsS "$url" \
         --max-time $AIWB_API_TIMEOUT \
         --connect-timeout $AIWB_API_CONNECT_TIMEOUT \
         --no-buffer \
-        -H "Authorization: Bearer $api_key" \
+        -H @"$header_file" \
         -H "Content-Type: application/json" \
         -d @"$request_file" \
         -o "$curl_output" \
@@ -959,7 +976,7 @@ call_openai() {
 
     # Check if interrupted (exit code 130 is SIGINT)
     if [[ $exit_code -eq $AIWB_EXIT_SIGINT ]]; then
-        rm -f "$curl_error" "$curl_output" "$request_file"
+        rm -f "$curl_error" "$curl_output" "$request_file" "$header_file"
         echo "" >&2
         err "Request interrupted by user"
         return 130
@@ -992,13 +1009,13 @@ Models AIWB offers for OpenAI: $(get_available_models openai)"
             error_code="$exit_code"
         fi
 
-        rm -f "$curl_error" "$curl_output" "$request_file"
+        rm -f "$curl_error" "$curl_output" "$request_file" "$header_file"
         display_api_error "OpenAI" "$error_msg" "$response_data" "$model" "$error_code"
         return 1
     fi
 
     response=$(cat "$curl_output" 2>/dev/null || echo "")
-    rm -f "$curl_error" "$curl_output" "$request_file"
+    rm -f "$curl_error" "$curl_output" "$request_file" "$header_file"
 
     # Check for API errors in response (even with 200 status)
     if echo "$response" | jq -e '.error' >/dev/null 2>&1; then
@@ -1087,12 +1104,15 @@ call_groq() {
     echo "$request_body" > "$request_file"
 
     # Use curl with proper output/error separation and make it interruptible
+    local header_file
+    header_file="$(secret_header_file "Authorization: Bearer $api_key")"
+
     set +e  # Temporarily disable exit on error
     curl -fsS "$url" \
         --max-time $AIWB_API_TIMEOUT \
         --connect-timeout $AIWB_API_CONNECT_TIMEOUT \
         --no-buffer \
-        -H "Authorization: Bearer $api_key" \
+        -H @"$header_file" \
         -H "Content-Type: application/json" \
         -d @"$request_file" \
         -o "$curl_output" \
@@ -1106,7 +1126,7 @@ call_groq() {
 
     # Check if interrupted (exit code 130 is SIGINT)
     if [[ $exit_code -eq $AIWB_EXIT_SIGINT ]]; then
-        rm -f "$curl_error" "$curl_output" "$request_file"
+        rm -f "$curl_error" "$curl_output" "$request_file" "$header_file"
         echo "" >&2
         err "Request interrupted by user"
         return 130
@@ -1127,13 +1147,13 @@ call_groq() {
             error_code="$exit_code"
         fi
 
-        rm -f "$curl_error" "$curl_output" "$request_file"
+        rm -f "$curl_error" "$curl_output" "$request_file" "$header_file"
         display_api_error "Groq" "$error_msg" "$response_data" "$model" "$error_code"
         return 1
     fi
 
     response=$(cat "$curl_output" 2>/dev/null || echo "")
-    rm -f "$curl_error" "$curl_output" "$request_file"
+    rm -f "$curl_error" "$curl_output" "$request_file" "$header_file"
 
     # Validate JSON response
     if ! validate_json "$response"; then
@@ -1227,12 +1247,15 @@ call_xai() {
     echo "$request_body" > "$request_file"
 
     # Use curl with proper output/error separation and make it interruptible
+    local header_file
+    header_file="$(secret_header_file "Authorization: Bearer $api_key")"
+
     set +e  # Temporarily disable exit on error
     curl -fsS "$url" \
         --max-time $AIWB_API_TIMEOUT \
         --connect-timeout $AIWB_API_CONNECT_TIMEOUT \
         --no-buffer \
-        -H "Authorization: Bearer $api_key" \
+        -H @"$header_file" \
         -H "Content-Type: application/json" \
         -d @"$request_file" \
         -o "$curl_output" \
@@ -1246,7 +1269,7 @@ call_xai() {
 
     # Check if interrupted (exit code 130 is SIGINT)
     if [[ $exit_code -eq $AIWB_EXIT_SIGINT ]]; then
-        rm -f "$curl_error" "$curl_output" "$request_file"
+        rm -f "$curl_error" "$curl_output" "$request_file" "$header_file"
         echo "" >&2
         err "Request interrupted by user"
         return 130
@@ -1267,13 +1290,13 @@ call_xai() {
             error_code="$exit_code"
         fi
 
-        rm -f "$curl_error" "$curl_output" "$request_file"
+        rm -f "$curl_error" "$curl_output" "$request_file" "$header_file"
         display_api_error "xAI (Grok)" "$error_msg" "$response_data" "$model" "$error_code"
         return 1
     fi
 
     response=$(cat "$curl_output" 2>/dev/null || echo "")
-    rm -f "$curl_error" "$curl_output" "$request_file"
+    rm -f "$curl_error" "$curl_output" "$request_file" "$header_file"
 
     # Validate JSON response
     if ! validate_json "$response"; then
