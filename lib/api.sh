@@ -288,7 +288,7 @@ estimate_file_tokens() {
 
 call_gemini() {
     local prompt="$1"
-    local model="${2:-gemini-2.5-flash}"
+    local model="${2:-$(get_default_model gemini)}"
     local max_tokens="${3:-$AIWB_MAX_TOKENS_DEFAULT}"
     local temperature="${4:-$AIWB_TEMPERATURE_DEFAULT}"
 
@@ -307,13 +307,17 @@ call_gemini() {
         --rawfile text "$prompt_file" \
         --argjson max "$max_tokens" \
         --argjson temp "$temperature" \
+        --arg think "${AIWB_GEMINI_THINKING_BUDGET:-}" \
         '{
             contents: [{role: "user", parts: [{text: $text}]}],
             generationConfig: {
                 temperature: $temp,
                 maxOutputTokens: $max
             }
-        }')
+        }
+        | if ($think | test("^[0-9]+$"))
+          then .generationConfig.thinkingConfig = {thinkingBudget: ($think | tonumber)}
+          else . end')
     rm -f "$prompt_file"
 
     local response
@@ -435,7 +439,7 @@ call_gemini() {
 # Stream Gemini response (if supported)
 stream_gemini() {
     local prompt="$1"
-    local model="${2:-gemini-1.5-flash}"
+    local model="${2:-$(get_default_model gemini)}"
 
     # Note: Streaming requires different API endpoint and handling
     # For now, fall back to regular call
@@ -445,7 +449,7 @@ stream_gemini() {
 # Call Gemini with vision support (images)
 call_gemini_vision() {
     local prompt="$1"
-    local model="${2:-gemini-2.0-flash-exp}"
+    local model="${2:-$(get_default_model gemini)}"
     local max_tokens="${3:-$AIWB_MAX_TOKENS_DEFAULT}"
     local temperature="${4:-$AIWB_TEMPERATURE_DEFAULT}"
     shift 4
@@ -602,7 +606,7 @@ call_gemini_vision() {
 
 call_claude() {
     local prompt="$1"
-    local model="${2:-claude-3-haiku-20240307}"
+    local model="${2:-$(get_default_model claude)}"
     local max_tokens="${3:-4096}"  # Claude 3 Haiku max is 4096
     local temperature="${4:-$AIWB_TEMPERATURE_DEFAULT}"
 
@@ -722,7 +726,7 @@ call_claude() {
 # Call Claude with vision support (images)
 call_claude_vision() {
     local prompt="$1"
-    local model="${2:-claude-3-5-sonnet-20240620}"
+    local model="${2:-$(get_default_model claude)}"
     local max_tokens="${3:-4096}"
     local temperature="${4:-$AIWB_TEMPERATURE_DEFAULT}"
     shift 4
@@ -857,7 +861,7 @@ call_claude_vision() {
 
 call_openai() {
     local prompt="$1"
-    local model="${2:-gpt-4o-mini}"
+    local model="${2:-$(get_default_model openai)}"
     local max_tokens="${3:-$AIWB_MAX_TOKENS_DEFAULT}"
     local temperature="${4:-$AIWB_TEMPERATURE_DEFAULT}"
 
@@ -939,7 +943,7 @@ Possible reasons:
   - The model hasn't been released yet
   - You don't have access to this model with your API key
 
-Available OpenAI models: gpt-4o, gpt-4o-mini, gpt-4-turbo, o1, o1-mini, o1-preview, o3, o3-mini, o3-pro"
+Models AIWB offers for OpenAI: $(get_available_models openai)"
             fi
         else
             # Fallback to curl error if no JSON error
@@ -1000,7 +1004,7 @@ Available OpenAI models: gpt-4o, gpt-4o-mini, gpt-4-turbo, o1, o1-mini, o1-previ
 
 call_groq() {
     local prompt="$1"
-    local model="${2:-llama-3.3-70b-versatile}"
+    local model="${2:-$(get_default_model groq)}"
     local max_tokens="${3:-$AIWB_MAX_TOKENS_DEFAULT}"
     local temperature="${4:-$AIWB_TEMPERATURE_DEFAULT}"
 
@@ -1136,7 +1140,7 @@ call_groq() {
 
 call_xai() {
     local prompt="$1"
-    local model="${2:-grok-beta}"
+    local model="${2:-$(get_default_model xai)}"
     local max_tokens="${3:-$AIWB_MAX_TOKENS_DEFAULT}"
     local temperature="${4:-$AIWB_TEMPERATURE_DEFAULT}"
 
@@ -1272,7 +1276,7 @@ call_xai() {
 
 call_ollama() {
     local prompt="$1"
-    local model="${2:-llama3.2:latest}"
+    local model="${2:-$(get_default_model ollama)}"
     local endpoint="${OLLAMA_ENDPOINT:-http://localhost:11434}"
 
     if ! have ollama && ! curl -fsS "$endpoint" >/dev/null 2>&1; then
@@ -1527,92 +1531,17 @@ get_pricing() {
     local model="$2"
     local token_type="${3:-input}"  # input or output
 
-    # Pricing as of 2025 (updated with latest models from working_code_models_14.11.txt)
-    case "$provider" in
-        gemini)
-            case "$model" in
-                *2.5-flash-lite*|*flash-2.5-lite*) [[ "$token_type" == "input" ]] && echo "0.10" || echo "0.40" ;;
-                *2.5-flash*|*flash-2.5*)           [[ "$token_type" == "input" ]] && echo "0.30" || echo "2.50" ;;
-                *2.5-pro*|*pro-2.5*)               [[ "$token_type" == "input" ]] && echo "1.25" || echo "10.00" ;;
-                *2.0-flash-lite*|*flash-2.0-lite*) [[ "$token_type" == "input" ]] && echo "0.075" || echo "0.30" ;;
-                *2.0-flash-001*|*flash-2.0-001*)   [[ "$token_type" == "input" ]] && echo "0.075" || echo "0.30" ;;
-                *flash*)                           [[ "$token_type" == "input" ]] && echo "0.075" || echo "0.30" ;;
-                *pro*)                             [[ "$token_type" == "input" ]] && echo "1.25" || echo "5.00" ;;
-                *) echo "0.30" ;;
-            esac
-            ;;
-        claude)
-            case "$model" in
-                *haiku-4-5*|*4-5-haiku*)             [[ "$token_type" == "input" ]] && echo "1.00" || echo "5.00" ;;
-                *haiku*)                             [[ "$token_type" == "input" ]] && echo "0.25" || echo "1.25" ;;
-                *sonnet-4-5*|*4-5-sonnet*)           [[ "$token_type" == "input" ]] && echo "3.00" || echo "15.00" ;;
-                *sonnet-4*|*4-sonnet*)               [[ "$token_type" == "input" ]] && echo "3.00" || echo "15.00" ;;
-                *3-7-sonnet*)                        [[ "$token_type" == "input" ]] && echo "3.00" || echo "15.00" ;;
-                *sonnet*)                            [[ "$token_type" == "input" ]] && echo "3.00" || echo "15.00" ;;
-                *opus-4-1*|*4-1-opus*)               [[ "$token_type" == "input" ]] && echo "15.00" || echo "75.00" ;;
-                *opus-4*|*4-opus*)                   [[ "$token_type" == "input" ]] && echo "15.00" || echo "75.00" ;;
-                *opus*)                              [[ "$token_type" == "input" ]] && echo "15.00" || echo "75.00" ;;
-                *) echo "3.00" ;;
-            esac
-            ;;
-        openai)
-            case "$model" in
-                *gpt-5.1*)     [[ "$token_type" == "input" ]] && echo "3.00" || echo "12.00" ;;
-                *gpt-5-pro*)   [[ "$token_type" == "input" ]] && echo "2.50" || echo "10.00" ;;
-                *gpt-5-mini*)  [[ "$token_type" == "input" ]] && echo "0.20" || echo "0.80" ;;
-                *gpt-5-nano*)  [[ "$token_type" == "input" ]] && echo "0.10" || echo "0.40" ;;
-                *gpt-5*)       [[ "$token_type" == "input" ]] && echo "2.50" || echo "10.00" ;;
-                *gpt-4.1*)     [[ "$token_type" == "input" ]] && echo "2.50" || echo "10.00" ;;
-                *gpt-4o-mini*) [[ "$token_type" == "input" ]] && echo "0.15" || echo "0.60" ;;
-                *gpt-4o*)      [[ "$token_type" == "input" ]] && echo "2.50" || echo "10.00" ;;
-                *gpt-4*)       [[ "$token_type" == "input" ]] && echo "2.50" || echo "10.00" ;;
-                *gpt-3.5*)     [[ "$token_type" == "input" ]] && echo "0.50" || echo "1.50" ;;
-                *codex*)       [[ "$token_type" == "input" ]] && echo "0.30" || echo "1.20" ;;
-                *o3*)          [[ "$token_type" == "input" ]] && echo "2.50" || echo "10.00" ;;
-                *o1*)          [[ "$token_type" == "input" ]] && echo "2.50" || echo "10.00" ;;
-                *) echo "0.15" ;;
-            esac
-            ;;
-        groq)
-            # Groq pricing for available models (updated with new models)
-            case "$model" in
-                *gpt-oss-120b*)     [[ "$token_type" == "input" ]] && echo "0.10" || echo "0.15" ;;
-                *gpt-oss-20b*)      [[ "$token_type" == "input" ]] && echo "0.05" || echo "0.08" ;;
-                *compound-min*)     [[ "$token_type" == "input" ]] && echo "0.05" || echo "0.08" ;;
-                *llama-4-maverick*) [[ "$token_type" == "input" ]] && echo "0.50" || echo "0.77" ;;
-                *llama-4-scout*)    [[ "$token_type" == "input" ]] && echo "0.11" || echo "0.34" ;;
-                *llama-3.3-70b*)    [[ "$token_type" == "input" ]] && echo "0.059" || echo "0.079" ;;
-                *llama-3.2*)        [[ "$token_type" == "input" ]] && echo "0.005" || echo "0.008" ;;
-                *llama-3.1-70b*)    [[ "$token_type" == "input" ]] && echo "0.059" || echo "0.079" ;;
-                *llama-3.1-8b*)     [[ "$token_type" == "input" ]] && echo "0.005" || echo "0.008" ;;
-                *mixtral*)          [[ "$token_type" == "input" ]] && echo "0.024" || echo "0.024" ;;
-                *gemma*)            [[ "$token_type" == "input" ]] && echo "0.005" || echo "0.008" ;;
-                *) echo "0.05" ;;
-            esac
-            ;;
-        xai)
-            # xAI Grok pricing (as of January 2025 - updated with official models)
-            case "$model" in
-                *grok-4-0709*)              [[ "$token_type" == "input" ]] && echo "5.00" || echo "15.00" ;;
-                *grok-4-fast-reasoning*)    [[ "$token_type" == "input" ]] && echo "5.00" || echo "15.00" ;;
-                *grok-4-fast-non-reasoning*)[[ "$token_type" == "input" ]] && echo "3.00" || echo "10.00" ;;
-                *grok-4*)                   [[ "$token_type" == "input" ]] && echo "5.00" || echo "15.00" ;;
-                *grok-3-mini*)              [[ "$token_type" == "input" ]] && echo "0.30" || echo "0.50" ;;
-                *grok-3*)                   [[ "$token_type" == "input" ]] && echo "3.00" || echo "15.00" ;;
-                *grok-code-fast*)           [[ "$token_type" == "input" ]] && echo "3.00" || echo "15.00" ;;
-                *grok-2-vision*)            [[ "$token_type" == "input" ]] && echo "2.00" || echo "10.00" ;;
-                *grok-2*)                   [[ "$token_type" == "input" ]] && echo "2.00" || echo "10.00" ;;
-                *grok-beta*)                [[ "$token_type" == "input" ]] && echo "5.00" || echo "15.00" ;;
-                *) echo "5.00" ;;
-            esac
-            ;;
-        ollama)
-            echo "0"  # Local, no cost
-            ;;
-        *)
-            echo "0"
-            ;;
-    esac
+    # The price table is in lib/models.conf; unknown providers and ollama are free
+    local table="AIWB_PRICES_${provider//[^a-z]/}[@]"
+    local entry pattern input output
+    for entry in "${!table}"; do
+        read -r pattern input output <<< "$entry"
+        if [[ "$model" == $pattern ]]; then
+            [[ "$token_type" == "input" ]] && echo "$input" || echo "$output"
+            return 0
+        fi
+    done
+    echo "0"
 }
 
 # Calculate cost

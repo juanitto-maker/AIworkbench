@@ -6,6 +6,13 @@
 
 [[ -z "${AIWB_LIB_COMMON_LOADED:-}" ]] && source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
 
+# Model ids, output limits and prices
+if [[ -f "$(dirname "${BASH_SOURCE[0]}")/models.conf" ]]; then
+    source "$(dirname "${BASH_SOURCE[0]}")/models.conf"
+else
+    printf '%s\n' "AIWB: lib/models.conf is missing, please reinstall or copy it next to the other libraries" >&2
+fi
+
 # ============================================================================
 # CONSTANTS - Centralized configuration values
 # ============================================================================
@@ -173,7 +180,12 @@ get_default_config() {
   "version": "2.0.0",
   "workspace": "",
   "model_provider": "gemini",
-  "model_name": "2.5-flash",
+  "model_name": "gemini-2.5-flash",
+  "gemini_model": "",
+  "claude_model": "",
+  "openai_model": "",
+  "groq_model": "",
+  "xai_model": "",
   "current_task": "",
   "current_project": "",
   "preferences": {
@@ -270,7 +282,7 @@ save_session() {
     local workspace provider model task project
     workspace="$(config_get workspace)"
     provider="$(config_get model_provider 'gemini')"
-    model="$(config_get model_name '2.5-flash')"
+    model="$(config_get model_name "$(get_default_model "$provider")")"
     task="$(config_get current_task '')"
     project="$(config_get current_project '')"
 
@@ -312,55 +324,126 @@ load_session() {
 # MODEL DEFAULTS
 # ============================================================================
 
+# The provider's default model: "<provider>_model" from the config if set,
+# else the one in lib/models.conf
 get_default_model() {
     local provider="${1:-gemini}"
+    provider="${provider//[^a-z]/}"
 
-    case "$provider" in
-        gemini) echo "2.5-flash" ;;
-        claude) echo "haiku-4-5-20251001" ;;
-        openai) echo "gpt-4o-mini-2024-07-18" ;;
-        groq) echo "llama-3.3-70b-versatile" ;;
-        xai) echo "grok-3" ;;
-        ollama) echo "llama3.2:latest" ;;
-        *) echo "" ;;
-    esac
+    local configured="" config_file
+    config_file="$(get_config_file)"
+    if [[ -f "$config_file" ]]; then
+        configured="$(json_get ".${provider}_model" "$config_file" 2>/dev/null)" || configured=""
+    fi
+
+    if [[ -n "$configured" && "$configured" != "null" ]]; then
+        case "$provider" in
+            gemini|claude) configured="$provider-${configured#"$provider"-}" ;;
+        esac
+        echo "$configured"
+        return 0
+    fi
+
+    local var="AIWB_DEFAULT_MODEL_${provider}"
+    echo "${!var:-}"
 }
 
 get_available_models() {
     local provider="${1:-gemini}"
+    provider="${provider//[^a-z]/}"
+
+    if [[ "$provider" == "ollama" ]] && have ollama; then
+        ollama list 2>/dev/null | tail -n +2 | awk '{print $1}' | tr '\n' ' '
+        return 0
+    fi
+
+    local var="AIWB_MODELS_${provider}"
+    local list="${!var:-}" default_model
+    [[ -z "$list" ]] && { echo ""; return 0; }
+
+    # A default set in the config is offered even if the registry lacks it
+    default_model="$(get_default_model "$provider")"
+    if [[ -n "$default_model" && " $list " != *" $default_model "* ]]; then
+        list="$default_model $list"
+    fi
+    echo "$list"
+}
+
+# ============================================================================
+# MIGRATION OF STORED MODEL NAMES
+# ============================================================================
+
+# What a stored model name should be now: full id for Gemini and Claude, the
+# provider's default where the name is empty or the model has been retired
+current_model_name() {
+    local provider="$1" model="$2"
+
+    if [[ -z "$model" || "$model" == "null" ]]; then
+        get_default_model "$provider"
+        return 0
+    fi
 
     case "$provider" in
-        gemini)
-            # Gemini 2.x models (updated from working_code_models_14.11.txt)
-            echo "2.5-flash 2.5-pro 2.5-flash-lite 2.0-flash 2.0-flash-001 2.0-flash-lite-001 2.0-flash-lite"
-            ;;
-        claude)
-            # Claude models (updated from working_code_models_14.11.txt)
-            echo "haiku-4-5-20251001 sonnet-4-5-20250929 opus-4-1-20250805 opus-4-20250514 sonnet-4-20250514 3-7-sonnet-20250219 3-5-haiku-20241022 3-haiku-20240307"
-            ;;
-        openai)
-            # OpenAI models (verified working)
-            echo "gpt-4.1-2025-04-14 gpt-4.1-mini gpt-4o gpt-4o-mini-2024-07-18"
-            ;;
-        groq)
-            # Groq models (verified working)
-            echo "llama-3.3-70b-versatile openai/gpt-oss-120b openai/gpt-oss-20b"
-            ;;
-        xai)
-            # xAI Grok models (updated from working_code_models_14.11.txt)
-            echo "grok-2-1212 grok-2-vision-1212 grok-3 grok-3-mini grok-4-0709 grok-4-fast-non-reasoning grok-4-fast-reasoning grok-code-fast-1"
-            ;;
-        ollama)
-            if have ollama; then
-                ollama list 2>/dev/null | tail -n +2 | awk '{print $1}' | tr '\n' ' '
-            else
-                echo "llama3.2:latest mistral:latest codellama:latest"
-            fi
+        gemini|claude) model="$provider-${model#"$provider"-}" ;;
+    esac
+
+    case "$model" in
+        gemini-1.*|gemini-2.0-*|claude-3*|claude-*-4-20250514|grok-beta|grok-2*)
+            get_default_model "$provider"
             ;;
         *)
-            echo ""
+            echo "$model"
             ;;
     esac
+}
+
+# Rewrite the model in one "provider key / model key" pair of a JSON file
+_migrate_model_pair() {
+    local file="$1" provider_key="$2" model_key="$3" fallback_provider="$4"
+    local provider model new full tmp
+
+    provider="$(json_get ".$provider_key" "$file" 2>/dev/null)"
+    model="$(json_get ".$model_key" "$file" 2>/dev/null)"
+    [[ "$model" == "null" ]] && model=""
+    [[ -z "$provider" || "$provider" == "null" ]] && provider="$fallback_provider"
+
+    new="$(current_model_name "$provider" "$model")"
+    [[ -z "$new" || "$new" == "$model" ]] && return 0
+
+    tmp="$(aiwb_mktemp)"
+    jq --arg p "$provider" --arg m "$new" ".$provider_key = \$p | .$model_key = \$m" "$file" > "$tmp" && mv "$tmp" "$file"
+
+    # Adding the prefix is silent, replacing a model is not
+    full="$model"
+    case "$provider" in
+        gemini|claude) full="$provider-${model#"$provider"-}" ;;
+    esac
+    if [[ -n "$model" && "$full" != "$new" ]]; then
+        warn "Model '$model' is no longer offered, now using '$new'"
+    fi
+}
+
+# Older configs hold short names, retired ids or (from install.sh) no model
+migrate_model_config() {
+    local config_file session_file
+    config_file="$(get_config_file)"
+    session_file="$(get_session_file)"
+
+    if [[ -f "$config_file" ]]; then
+        _migrate_model_pair "$config_file" model_provider model_name gemini
+        local swarm_key provider_default
+        for swarm_key in worker aggregator; do
+            provider_default="gemini"
+            [[ "$swarm_key" == "aggregator" ]] && provider_default="claude"
+            if [[ -n "$(jq -r ".swarm.${swarm_key}_model // empty" "$config_file" 2>/dev/null)" ]]; then
+                _migrate_model_pair "$config_file" "swarm.${swarm_key}_provider" "swarm.${swarm_key}_model" "$provider_default"
+            fi
+        done
+    fi
+
+    if [[ -f "$session_file" ]]; then
+        _migrate_model_pair "$session_file" model_provider model_name gemini
+    fi
 }
 
 # ============================================================================

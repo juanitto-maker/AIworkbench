@@ -151,6 +151,10 @@ initialize() {
     load_session
     debug "After load_session..."
 
+    migrate_model_config || true
+    # the swarm settings were read when the library was sourced
+    declare -F swarm_init >/dev/null && swarm_init
+
     debug "About to load keys..."
     load_keys || true
     debug "After load keys..."

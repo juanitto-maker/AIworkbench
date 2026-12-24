@@ -14,9 +14,9 @@
 SWARM_ENABLED=false
 SWARM_STRATEGY="auto"
 SWARM_WORKER_PROVIDER="gemini"
-SWARM_WORKER_MODEL="2.5-flash"
+SWARM_WORKER_MODEL=""      # empty = the provider's default (lib/models.conf)
 SWARM_AGGREGATOR_PROVIDER="claude"
-SWARM_AGGREGATOR_MODEL="sonnet-4-5-20250929"
+SWARM_AGGREGATOR_MODEL=""  # empty = AIWB_SWARM_AGGREGATOR_MODEL
 SWARM_WORKERS=5
 SWARM_MIN_TOKENS=100   # Minimum tokens to activate swarm (very low for easy testing)
 SWARM_FORCE=false      # Force swarm mode regardless of token count
@@ -26,9 +26,11 @@ swarm_init() {
     SWARM_ENABLED=$(config_get "swarm.enabled" "false")
     SWARM_STRATEGY=$(config_get "swarm.strategy" "auto")
     SWARM_WORKER_PROVIDER=$(config_get "swarm.worker_provider" "gemini")
-    SWARM_WORKER_MODEL=$(config_get "swarm.worker_model" "2.5-flash")
+    SWARM_WORKER_MODEL=$(config_get "swarm.worker_model" "$(get_default_model "$SWARM_WORKER_PROVIDER")")
     SWARM_AGGREGATOR_PROVIDER=$(config_get "swarm.aggregator_provider" "claude")
-    SWARM_AGGREGATOR_MODEL=$(config_get "swarm.aggregator_model" "sonnet-4-5-20250929")
+    local aggregator_default="${AIWB_SWARM_AGGREGATOR_MODEL:-}"
+    [[ "$SWARM_AGGREGATOR_PROVIDER" != "claude" ]] && aggregator_default="$(get_default_model "$SWARM_AGGREGATOR_PROVIDER")"
+    SWARM_AGGREGATOR_MODEL=$(config_get "swarm.aggregator_model" "$aggregator_default")
     SWARM_WORKERS=$(config_get "swarm.workers" "5")
     SWARM_MIN_TOKENS=$(config_get "swarm.min_tokens" "100")
     SWARM_FORCE=$(config_get "swarm.force" "false")
@@ -152,30 +154,40 @@ menu_swarm_strategy() {
 
 # Worker model selection
 menu_swarm_worker_model() {
+    local gemini_model groq_model claude_model
+    gemini_model="$(get_default_model gemini)"
+    groq_model="$(get_default_model groq)"
+    claude_model="$(get_default_model claude)"
+
+    local opt_gemini="gemini/$gemini_model ⭐"
+    local opt_lite="gemini/gemini-2.5-flash-lite ⭐⭐"
+    local opt_groq="groq/$groq_model"
+    local opt_claude="claude/$claude_model"
+
     local choice
     choice=$(ui_choose "Select Worker Model (for parallel tasks)" \
-        "gemini/2.5-flash (\$0.10/1M) ⭐" \
-        "gemini/2.0-flash-lite (\$0.05/1M) ⭐⭐" \
-        "groq/llama-3.3-70b (\$0.59/1M)" \
-        "claude/3.5-haiku (\$1.00/1M)" \
+        "$opt_gemini" \
+        "$opt_lite" \
+        "$opt_groq" \
+        "$opt_claude" \
         "Back")
 
     case "$choice" in
-        "gemini/2.5-flash"*)
+        "$opt_gemini")
             SWARM_WORKER_PROVIDER="gemini"
-            SWARM_WORKER_MODEL="2.5-flash"
+            SWARM_WORKER_MODEL="$gemini_model"
             ;;
-        "gemini/2.0-flash-lite"*)
+        "$opt_lite")
             SWARM_WORKER_PROVIDER="gemini"
-            SWARM_WORKER_MODEL="2.0-flash-lite"
+            SWARM_WORKER_MODEL="gemini-2.5-flash-lite"
             ;;
-        "groq/llama-3.3-70b"*)
+        "$opt_groq")
             SWARM_WORKER_PROVIDER="groq"
-            SWARM_WORKER_MODEL="llama-3.3-70b-versatile"
+            SWARM_WORKER_MODEL="$groq_model"
             ;;
-        "claude/3.5-haiku"*)
+        "$opt_claude")
             SWARM_WORKER_PROVIDER="claude"
-            SWARM_WORKER_MODEL="3-haiku-20240307"
+            SWARM_WORKER_MODEL="$claude_model"
             ;;
         "Back"|"")
             return 0
@@ -189,35 +201,40 @@ menu_swarm_worker_model() {
 
 # Aggregator model selection
 menu_swarm_aggregator_model() {
+    local claude_model gemini_model openai_model
+    claude_model="$(get_default_model claude)"
+    gemini_model="$(get_default_model gemini)"
+    openai_model="$(get_default_model openai)"
+
+    local opt_sonnet="claude/${AIWB_SWARM_AGGREGATOR_MODEL} ⭐⭐"
+    local opt_claude="claude/$claude_model ⭐"
+    local opt_gemini="gemini/$gemini_model"
+    local opt_openai="openai/$openai_model"
+
     local choice
     choice=$(ui_choose "Select Aggregator Model (for final synthesis)" \
-        "claude/sonnet-4.5 (\$3.00/1M) ⭐⭐ NEW" \
-        "claude/3.5-sonnet (\$3.00/1M) ⭐⭐" \
-        "claude/3.5-haiku (\$1.00/1M) ⭐" \
-        "gemini/2.5-flash (\$0.10/1M)" \
-        "openai/gpt-4o (\$2.50/1M)" \
+        "$opt_sonnet" \
+        "$opt_claude" \
+        "$opt_gemini" \
+        "$opt_openai" \
         "Back")
 
     case "$choice" in
-        "claude/sonnet-4.5"*)
+        "$opt_sonnet")
             SWARM_AGGREGATOR_PROVIDER="claude"
-            SWARM_AGGREGATOR_MODEL="sonnet-4-5-20250929"
+            SWARM_AGGREGATOR_MODEL="$AIWB_SWARM_AGGREGATOR_MODEL"
             ;;
-        "claude/3.5-sonnet"*)
+        "$opt_claude")
             SWARM_AGGREGATOR_PROVIDER="claude"
-            SWARM_AGGREGATOR_MODEL="3-5-sonnet-20240620"
+            SWARM_AGGREGATOR_MODEL="$claude_model"
             ;;
-        "claude/3.5-haiku"*)
-            SWARM_AGGREGATOR_PROVIDER="claude"
-            SWARM_AGGREGATOR_MODEL="3-haiku-20240307"
-            ;;
-        "gemini/2.5-flash"*)
+        "$opt_gemini")
             SWARM_AGGREGATOR_PROVIDER="gemini"
-            SWARM_AGGREGATOR_MODEL="2.0-flash-exp"
+            SWARM_AGGREGATOR_MODEL="$gemini_model"
             ;;
-        "openai/gpt-4o"*)
+        "$opt_openai")
             SWARM_AGGREGATOR_PROVIDER="openai"
-            SWARM_AGGREGATOR_MODEL="gpt-4o"
+            SWARM_AGGREGATOR_MODEL="$openai_model"
             ;;
         "Back"|"")
             return 0

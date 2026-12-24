@@ -251,7 +251,7 @@ if [[ -f "${AIWB_REPO_DIR}/aiwb" ]]; then
   if [[ -d "${AIWB_REPO_DIR}/lib" ]]; then
     msg "Installing libraries → ${DEST_BIN}/lib/"
     mkdir -p "${DEST_BIN}/lib"
-    cp -f "${AIWB_REPO_DIR}/lib/"*.sh "${DEST_BIN}/lib/"
+    cp -f "${AIWB_REPO_DIR}/lib/"*.sh "${AIWB_REPO_DIR}/lib/"*.conf "${DEST_BIN}/lib/"
     chmod +x "${DEST_BIN}/lib/"*.sh 2>/dev/null || true
   else
     err "lib/ directory not found in repo!"
@@ -263,31 +263,8 @@ fi
 # Ensure PATH
 ensure_path_export "${DEST_BIN}"
 
-# Bootstrap config.json if missing
-CONFIG_JSON="${AIWB_HOME}/config.json"
-if [[ ! -f "$CONFIG_JSON" ]]; then
-  msg "Creating default config at ${CONFIG_JSON}"
-  cat > "$CONFIG_JSON" <<'JSON'
-{
-  "workspace": {
-    "root": "~/.aiwb/workspace",
-    "projects": "~/.aiwb/workspace/projects",
-    "tasks": "~/.aiwb/workspace/tasks",
-    "snapshots": "~/.aiwb/workspace/snapshots",
-    "logs": "~/.aiwb/workspace/logs"
-  },
-  "models": {
-    "default_provider": "gemini",
-    "gemini_default": "2.5-flash",
-    "claude_default": "sonnet-4-5-20250929"
-  },
-  "ui": {
-    "chat_first": true,
-    "double_check_gate": true
-  }
-}
-JSON
-fi
+# No config is written here: aiwb creates ~/.aiwb/config.json on first run with
+# the defaults from lib/models.conf
 
 # Short success summary
 echo
