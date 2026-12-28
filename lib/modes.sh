@@ -26,6 +26,11 @@ MODE_UPLOADS=()
 MODE_CHECK_PROVIDER=""
 MODE_CHECK_MODEL=""
 MODE_CHECK_INSTRUCT=""
+# Verify-and-refine rounds used when a reviewer is set (0 = no verification)
+MODE_ITERATIONS_DEFAULT=2
+MODE_ITERATIONS=""
+# Newest output file written by this run
+MODE_LAST_OUTPUT_FILE=""
 
 #############################
 # Add file or directory to context with size validation
@@ -925,7 +930,7 @@ menu_outputs_browser() {
         local basename=$(basename "$file")
         local timestamp=$(stat -f%Sm -t "%Y-%m-%d %H:%M" "$file" 2>/dev/null || stat -c%y "$file" 2>/dev/null | cut -d'.' -f1)
         files+=("$basename ($timestamp)")
-    done < <(find "$output_dir" -name "*.md" ! -name "*.feedback.md" -type f -printf "%T@ %p\n" 2>/dev/null | sort -rn | cut -d' ' -f2- || find "$output_dir" -name "*.md" ! -name "*.feedback.md" -type f 2>/dev/null | sort -r)
+    done < <(find "$output_dir" -name "*.md" ! -name "*.feedback.md" ! -name "*.iter*.md" -type f -printf "%T@ %p\n" 2>/dev/null | sort -rn | cut -d' ' -f2- || find "$output_dir" -name "*.md" ! -name "*.feedback.md" ! -name "*.iter*.md" -type f 2>/dev/null | sort -r)
 
     if [[ ${#files[@]} -eq 0 ]]; then
         info "No output files found"
@@ -975,7 +980,7 @@ menu_view_outputs() {
         local basename=$(basename "$file")
         local timestamp=$(stat -f%Sm -t "%Y-%m-%d %H:%M" "$file" 2>/dev/null || stat -c%y "$file" 2>/dev/null | cut -d'.' -f1)
         files+=("$basename ($timestamp)")
-    done < <(find "$output_dir" -name "*.md" ! -name "*.feedback.md" -type f -printf "%T@ %p\n" 2>/dev/null | sort -rn | cut -d' ' -f2- || find "$output_dir" -name "*.md" ! -name "*.feedback.md" -type f 2>/dev/null | sort -r)
+    done < <(find "$output_dir" -name "*.md" ! -name "*.feedback.md" ! -name "*.iter*.md" -type f -printf "%T@ %p\n" 2>/dev/null | sort -rn | cut -d' ' -f2- || find "$output_dir" -name "*.md" ! -name "*.feedback.md" ! -name "*.iter*.md" -type f 2>/dev/null | sort -r)
 
     if [[ ${#files[@]} -eq 0 ]]; then
         info "No output files found"
@@ -1039,6 +1044,252 @@ menu_view_outputs() {
                 ;;
         esac
     done
+}
+
+# ============================================================================
+# GENERATE -> VERIFY -> REFINE
+# ============================================================================
+
+# Pick the reviewer for "auto": the other one of Gemini/Claude when it has a
+# key, otherwise the generator's own provider.
+resolve_auto_verifier() {
+    local gen_provider="$1" candidate
+    case "$gen_provider" in
+        gemini) candidate="claude" ;;
+        *) candidate="gemini" ;;
+    esac
+    if [[ -n "$gen_provider" ]] && ! has_api_key "$candidate"; then
+        candidate="$gen_provider"
+    fi
+    echo "$candidate"
+}
+
+# Set the reviewer from "none", "auto", "provider", "provider:auto" or
+# "provider:model" (the form used by headless callers)
+set_verifier_from_spec() {
+    local spec="$1" provider model
+    MODE_CHECK_PROVIDER=""
+    MODE_CHECK_MODEL=""
+
+    case "$spec" in
+        ""|none) return 0 ;;
+        auto) provider="auto"; model="auto" ;;
+        *:*) provider="${spec%%:*}"; model="${spec#*:}" ;;
+        *) provider="$spec"; model="auto" ;;
+    esac
+
+    case "$provider" in
+        auto|gemini|claude|openai|groq|xai|ollama) ;;
+        *)
+            warn "Unknown verifier '$spec' - verification is off for this run"
+            return 0
+            ;;
+    esac
+
+    MODE_CHECK_PROVIDER="$provider"
+    MODE_CHECK_MODEL="$model"
+}
+
+# Review prompt. $1 = task, $2 = draft, $3 = custom review instructions
+build_verify_prompt() {
+    local task="$1" draft="$2"
+    local instructions="${3:-Review the following code for quality, security, and best practices:}"
+
+    printf '%s\n\n=== ORIGINAL TASK ===\n%s\n\n=== GENERATED CODE ===\n%s\n\n=== INSTRUCTIONS ===\n%s\n%s\n' \
+        "$instructions" "$task" "$draft" \
+        "Provide specific, actionable feedback." \
+        'End your answer with one line, exactly "VERDICT: PASS" if the result can be used as it is, or "VERDICT: FAIL" if it needs changes.'
+}
+
+# The reviewer's verdict: the last line that is only "VERDICT: PASS" or
+# "VERDICT: FAIL". No such line counts as FAIL.
+verdict_of() {
+    local line
+    line=$(printf '%s\n' "$1" |
+        sed -e 's/[*_`#>]//g' -e 's/^[[:space:]-]*//' -e 's/[[:space:]]*$//' |
+        grep -iE '^VERDICT:[[:space:]]*(PASS|FAIL)[.!]?$' | tail -n 1)
+
+    case "$line" in
+        *[Pp][Aa][Ss][Ss]*) echo "PASS" ;;
+        *) echo "FAIL" ;;
+    esac
+}
+
+# $1 = task, $2 = previous draft, $3 = reviewer feedback
+build_revision_prompt() {
+    printf '%s\n\n=== YOUR PREVIOUS DRAFT ===\n%s\n\n=== REVIEWER FEEDBACK ===\n%s\n\n=== INSTRUCTIONS ===\n%s\n' \
+        "$1" "$2" "$3" \
+        "Fix the problems the reviewer found. Return the complete corrected output, not a diff."
+}
+
+# Cut-off answers: truncation_reset starts watching, truncation_seen tells
+# whether a call since then stopped at the token limit
+truncation_reset() {
+    [[ -z "${AIWB_TRUNCATION_FILE:-}" ]] && AIWB_TRUNCATION_FILE="$(aiwb_mktemp)"
+    export AIWB_TRUNCATION_FILE
+    : > "$AIWB_TRUNCATION_FILE"
+}
+
+truncation_seen() {
+    [[ -n "${AIWB_TRUNCATION_FILE:-}" && -s "$AIWB_TRUNCATION_FILE" ]]
+}
+
+# The sidecar "<output>.truncated" exists exactly when the output is incomplete
+mark_truncation() {
+    if [[ "$2" == "true" ]]; then
+        printf 'TRUNCATED\n' > "$1.truncated"
+    else
+        rm -f "$1.truncated"
+    fi
+}
+
+# True when another call of about $1 seconds still fits before the headless
+# deadline. Always true without a deadline (interactive use).
+refine_time_left() {
+    [[ -z "${AIWB_DEADLINE:-}" ]] && return 0
+    (( SECONDS + $1 < AIWB_DEADLINE ))
+}
+
+# Running total: previous total + the cost of one prompt/answer pair
+refine_add_cost() {
+    local total="$1" provider="$2" model="$3" cost
+    cost=$(calculate_cost "$provider" "$model" "$(estimate_tokens "$4")" "$(estimate_tokens "$5")")
+    awk "BEGIN {printf \"%.6f\", $total + ${cost:-0}}"
+}
+
+# Review the draft held in a file and rewrite it until the reviewer passes it
+# or the rounds are used up. The file always holds the newest complete draft.
+# Writes <name>.iterN.md, <name>.iterN.feedback.md and <name>.feedback.md.
+#
+# Usage: refine_loop TASK OUTPUT_FILE GEN_PROVIDER GEN_MODEL CHECK_PROVIDER \
+#                    CHECK_MODEL ROUNDS CHECK_INSTRUCTIONS [IMAGE...]
+# Sets: REFINE_VERDICT (PASS|FAIL|NONE), REFINE_REVIEWS, REFINE_REVISIONS,
+#       REFINE_GEN_COST, REFINE_CHECK_COST
+# Returns 130 when an interactive user interrupts, otherwise 0: a failed review
+# or revision keeps the draft that is already there.
+refine_loop() {
+    local task="$1" output_file="$2" gen_provider="$3" gen_model="$4"
+    local check_provider="$5" check_model="$6" rounds="$7" instructions="$8"
+    shift 8
+    local images=()
+    local image
+    for image in "$@"; do
+        [[ -n "$image" ]] && images+=("$image")
+    done
+
+    local stem="${output_file%.md}"
+    local draft feedback review_prompt revision_prompt revised rc round started
+    local gen_secs="${MODE_LAST_GEN_SECONDS:-0}"
+    local check_secs=$(( ${MODE_LAST_GEN_SECONDS:-0} / 2 ))
+    local unreviewed=false
+
+    REFINE_VERDICT="NONE"
+    REFINE_REVIEWS=0
+    REFINE_REVISIONS=0
+    REFINE_GEN_COST="0"
+    REFINE_CHECK_COST="0"
+
+    draft=$(cat "$output_file")
+
+    for ((round = 1; round <= rounds; round++)); do
+        if ! refine_time_left "$check_secs"; then
+            warn "Not enough time left for another review - keeping the current draft"
+            break
+        fi
+
+        printf '%s\n' "$draft" > "${stem}.iter${round}.md"
+        review_prompt=$(build_verify_prompt "$task" "$draft" "$instructions")
+
+        echo ""
+        msg "Running verification $round/$rounds with $check_provider ($check_model)..."
+        started=$SECONDS
+        feedback=$(call_api "$review_prompt" "$check_provider" "$check_model")
+        rc=$?
+        check_secs=$(( SECONDS - started ))
+
+        if [[ $rc -eq $AIWB_EXIT_SIGINT && "${AIWB_HEADLESS:-0}" != "1" ]]; then
+            return 130
+        fi
+        if [[ $rc -ne 0 || -z "$feedback" ]]; then
+            warn "Verification failed (exit $rc) - generator output preserved"
+            break
+        fi
+
+        REFINE_REVIEWS=$round
+        unreviewed=false
+        printf '%s\n' "$feedback" > "${stem}.iter${round}.feedback.md"
+        printf '%s\n' "$feedback" > "${stem}.feedback.md"
+        REFINE_CHECK_COST=$(refine_add_cost "$REFINE_CHECK_COST" "$check_provider" "$check_model" "$review_prompt" "$feedback")
+        track_usage "$check_provider" "$check_model" "$review_prompt" "$feedback"
+
+        echo ""
+        ui_info_box "VERIFICATION FEEDBACK ($round/$rounds)" "info"
+        echo ""
+        echo "$feedback"
+        echo ""
+        success "Feedback saved to: ${stem}.feedback.md"
+
+        REFINE_VERDICT=$(verdict_of "$feedback")
+        if [[ "$REFINE_VERDICT" == "PASS" ]]; then
+            success "Verdict: PASS"
+            break
+        fi
+
+        if [[ -z "$gen_provider" || -z "$gen_model" ]]; then
+            warn "Verdict: FAIL - no generator model is configured, so the draft is not revised"
+            break
+        fi
+        if ! refine_time_left "$gen_secs"; then
+            warn "Verdict: FAIL - not enough time left for a revision, keeping the current draft"
+            break
+        fi
+
+        msg "Verdict: FAIL - revising with $gen_provider ($gen_model)..."
+        revision_prompt=$(build_revision_prompt "$task" "$draft" "$feedback")
+        truncation_reset
+        started=$SECONDS
+        if [[ ${#images[@]} -gt 0 ]]; then
+            revised=$(call_api_with_images "$revision_prompt" "$gen_provider" "$gen_model" "" "${images[@]}")
+        else
+            revised=$(call_api "$revision_prompt" "$gen_provider" "$gen_model")
+        fi
+        rc=$?
+        gen_secs=$(( SECONDS - started ))
+
+        if [[ $rc -eq $AIWB_EXIT_SIGINT && "${AIWB_HEADLESS:-0}" != "1" ]]; then
+            return 130
+        fi
+        if [[ $rc -ne 0 || -z "$revised" ]]; then
+            warn "Revision failed (exit $rc) - keeping the current draft"
+            break
+        fi
+
+        if truncation_seen && [[ ! -f "$output_file.truncated" ]]; then
+            printf '%s\n' "$revised" > "${stem}.iter$((round + 1)).cut.md"
+            warn "The revision was cut off - keeping the complete draft (cut revision: ${stem}.iter$((round + 1)).cut.md)"
+            break
+        fi
+
+        draft="$revised"
+        printf '%s\n' "$draft" > "$output_file"
+        if truncation_seen; then
+            mark_truncation "$output_file" true
+        else
+            mark_truncation "$output_file" false
+        fi
+        REFINE_REVISIONS=$((REFINE_REVISIONS + 1))
+        unreviewed=true
+        REFINE_GEN_COST=$(refine_add_cost "$REFINE_GEN_COST" "$gen_provider" "$gen_model" "$revision_prompt" "$revised")
+        track_usage "$gen_provider" "$gen_model" "$revision_prompt" "$revised"
+        success "Revised output saved to: $output_file"
+    done
+
+    echo ""
+    msg "Verify and refine: $REFINE_REVIEWS review(s), $REFINE_REVISIONS revision(s), last verdict: $REFINE_VERDICT"
+    if [[ "$unreviewed" == "true" ]]; then
+        info "The last revision was not reviewed again"
+    fi
+    return 0
 }
 
 # Run mode execution
@@ -1122,31 +1373,42 @@ mode_run() {
     fi
 
     local check_cost="0"
-    if [[ -n "$MODE_CHECK_PROVIDER" && "$MODE_CHECK_PROVIDER" != "" ]]; then
-        local check_provider="$MODE_CHECK_PROVIDER"
-        local check_model="$MODE_CHECK_MODEL"
+    local revise_cost="0"
+    local rounds="${MODE_ITERATIONS:-$MODE_ITERATIONS_DEFAULT}"
+    local check_provider="" check_model=""
+    if [[ -n "$MODE_CHECK_PROVIDER" && "$rounds" -gt 0 ]]; then
+        check_provider="$MODE_CHECK_PROVIDER"
+        check_model="$MODE_CHECK_MODEL"
 
         if [[ "$check_provider" == "auto" ]]; then
-            case "$MODE_MODEL_PROVIDER" in
-                gemini) check_provider="claude" ;;
-                claude) check_provider="gemini" ;;
-                *) check_provider="gemini" ;;
-            esac
+            check_provider=$(resolve_auto_verifier "$MODE_MODEL_PROVIDER")
+            check_model="auto"
+        fi
+        if [[ -z "$check_model" || "$check_model" == "auto" ]]; then
             check_model=$(get_default_model "$check_provider")
         fi
 
-        local check_input=$((output_tokens + input_tokens / 4))
+        local check_input=$((output_tokens + input_tokens))
         local check_output=$((output_tokens / 4))
         check_cost=$(calculate_cost "$check_provider" "$check_model" "$check_input" "$check_output")
+        revise_cost=$(calculate_cost "$MODE_MODEL_PROVIDER" "$MODE_MODEL_NAME" "$((check_input + check_output))" "$output_tokens")
 
-        echo "Verification:"
+        echo "Verification and refinement:"
         echo "  Provider: $check_provider ($check_model)"
-        echo "  Estimated cost: \$${check_cost}"
+        echo "  Rounds: up to $rounds (stops at the first PASS)"
+        echo "  Estimated cost per review: \$${check_cost}"
+        echo "  Estimated cost per revision: \$${revise_cost}"
         echo ""
+    else
+        rounds=0
     fi
 
-    local total_cost=$(awk "BEGIN {printf \"%.4f\", $gen_cost + $check_cost}")
+    local total_cost=$(awk "BEGIN {printf \"%.4f\", $gen_cost + ($rounds > 0 ? $check_cost : 0)}")
+    local max_cost=$(awk "BEGIN {printf \"%.4f\", $gen_cost + $rounds * ($check_cost + $revise_cost)}")
     echo "Total estimated cost: \$${total_cost}"
+    if [[ "$rounds" -gt 0 ]]; then
+        echo "Highest estimate (every round fails the review): \$${max_cost}"
+    fi
     echo ""
 
     # In headless mode skip the interactive confirmation
@@ -1162,6 +1424,9 @@ mode_run() {
 
     local output
     local gen_exit=0
+    local gen_started=$SECONDS
+    MODE_LAST_OUTPUT_FILE=""
+    truncation_reset
 
     # Check if swarm mode should be used
     if [[ "$SWARM_ENABLED" = "true" ]]; then
@@ -1251,8 +1516,14 @@ mode_run() {
     model_slug=$(echo "$model_slug" | tr ' /' '_' | tr -cd '[:alnum:]_-')
     local output_file="$output_dir/${MODE_CURRENT}_${model_slug}_$(date +%Y%m%d_%H%M%S).md"
     echo "$output" > "$output_file"
+    MODE_LAST_OUTPUT_FILE="$output_file"
+    MODE_LAST_GEN_SECONDS=$((SECONDS - gen_started))
 
     success "Output saved to: $output_file"
+    if truncation_seen; then
+        mark_truncation "$output_file" true
+        warn "This output is incomplete (marker: $output_file.truncated)"
+    fi
 
     # Show preview
     echo ""
@@ -1269,75 +1540,13 @@ mode_run() {
     local actual_gen_cost=$(calculate_cost "$MODE_MODEL_PROVIDER" "$MODE_MODEL_NAME" "$actual_input" "$actual_output")
     track_usage "$MODE_MODEL_PROVIDER" "$MODE_MODEL_NAME" "$final_prompt" "$output"
 
-    # Run check if configured
+    # Verify and refine when a reviewer is configured
     local actual_check_cost="0"
-    if [[ -n "$MODE_CHECK_PROVIDER" ]]; then
-        echo ""
-        msg "Running verification..."
-
-        local check_provider="$MODE_CHECK_PROVIDER"
-        local check_model="$MODE_CHECK_MODEL"
-
-        if [[ "$check_provider" == "auto" ]]; then
-            case "$MODE_MODEL_PROVIDER" in
-                gemini) check_provider="claude" ;;
-                claude) check_provider="gemini" ;;
-                *) check_provider="gemini" ;;
-            esac
-            check_model=$(get_default_model "$check_provider")
-        fi
-
-        # Build check prompt
-        local check_prompt="${MODE_CHECK_INSTRUCT:-Review the following code for quality, security, and best practices:}
-
-=== GENERATED CODE ===
-$output
-
-=== INSTRUCTIONS ===
-Provide specific, actionable feedback."
-
-        # Show blinking cursor for verification (as requested by user)
-        ui_blink "Running verification with $check_provider..."
-
-        local feedback
-        feedback=$(call_api "$check_prompt" "$check_provider" "$check_model")
-        local verify_exit=$?
-
-        # Clear blinking cursor
-        ui_clear_line
-
-        # Check if interrupted or failed
-        if [[ $verify_exit -eq $AIWB_EXIT_SIGINT ]]; then
-            echo ""
-            # In headless mode, verifier failure is non-fatal — generator output
-            # is already saved, so the caller can still retrieve it.
-            if [[ "${AIWB_HEADLESS:-0}" == "1" ]]; then
-                warn "Verification interrupted — generator output preserved"
-            else
-                return 130
-            fi
-        fi
-
-        if [[ $verify_exit -eq 0 ]]; then
-            # Save feedback
-            local feedback_file="${output_file%.md}.feedback.md"
-            echo "$feedback" > "$feedback_file"
-
-            echo ""
-            ui_info_box "VERIFICATION FEEDBACK" "info"
-            echo ""
-            echo "$feedback"
-            echo ""
-            success "Feedback saved to: $feedback_file"
-
-            # Track check cost
-            local check_input=$(estimate_tokens "$check_prompt")
-            local check_output=$(estimate_tokens "$feedback")
-            actual_check_cost=$(calculate_cost "$check_provider" "$check_model" "$check_input" "$check_output")
-            track_usage "$check_provider" "$check_model" "$check_prompt" "$feedback"
-        elif [[ "${AIWB_HEADLESS:-0}" == "1" ]]; then
-            warn "Verification failed (exit $verify_exit) — generator output preserved"
-        fi
+    if [[ "$rounds" -gt 0 ]]; then
+        refine_loop "$final_prompt" "$output_file" "$MODE_MODEL_PROVIDER" "$MODE_MODEL_NAME" \
+            "$check_provider" "$check_model" "$rounds" "$MODE_CHECK_INSTRUCT" "${context_images[@]}" || return $?
+        actual_check_cost="$REFINE_CHECK_COST"
+        actual_gen_cost=$(awk "BEGIN {printf \"%.6f\", $actual_gen_cost + $REFINE_GEN_COST}")
     fi
 
     # Show actual costs
@@ -1483,3 +1692,6 @@ export -f menu_check_model menu_check_model_specific
 export -f menu_file_browser menu_outputs_browser menu_view_outputs menu_url_input
 export -f get_instruction_display get_model_display get_uploads_display get_check_display get_swarm_display
 export -f build_prompt_with_context get_context_images clear_all_mode_state
+export -f resolve_auto_verifier set_verifier_from_spec build_verify_prompt verdict_of
+export -f build_revision_prompt refine_time_left refine_add_cost refine_loop
+export -f truncation_reset truncation_seen mark_truncation

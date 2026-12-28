@@ -18,7 +18,8 @@ fi
 # Extract parameters
 prompt=$(echo "$json_input" | jq -r '.prompt // empty')
 provider=$(echo "$json_input" | jq -r '.provider // "gemini"')
-model=$(echo "$json_input" | jq -r '.model // "2.5-flash"')
+model=$(echo "$json_input" | jq -r '.model // empty')
+[[ -z "$model" ]] && model="$(get_default_model "$provider")"
 
 if [[ -z "$prompt" ]]; then
     echo '{"error": "Missing prompt"}' >&2
@@ -26,8 +27,8 @@ if [[ -z "$prompt" ]]; then
 fi
 
 # Call API (no UI!)
-result=$(call_api "$prompt" "$provider" "$model" 2>&1)
-exit_code=$?
+exit_code=0
+result=$(call_api "$prompt" "$provider" "$model" 2>&1) || exit_code=$?
 
 # Return JSON response
 if [[ $exit_code -eq 0 ]]; then

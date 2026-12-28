@@ -15,9 +15,14 @@ set_api_key() {
     local env_file
     env_file="$(get_env_file)"
 
-    # Validate key format (basic check)
+    # Validate key format (basic check); pasted keys often carry a space or newline
+    key="${key//[$'\t\r\n ']/}"
     if [[ -z "$key" ]]; then
         err "API key cannot be empty"
+        return 1
+    fi
+    if ! valid_key_chars "$key"; then
+        err "That does not look like an API key (unexpected characters), not saved"
         return 1
     fi
 
@@ -108,7 +113,7 @@ setup_keys_interactive() {
     # Check which keys are already set
     local env_file
     env_file="$(get_env_file)"
-    [[ -f "$env_file" ]] && source "$env_file"
+    [[ -f "$env_file" ]] && load_env_file "$env_file"
 
     local choice
 
@@ -259,7 +264,7 @@ decrypt_keys() {
     if [[ $? -eq 0 ]]; then
         chmod 600 "$env_file"
         success "Keys decrypted successfully"
-        source "$env_file"
+        load_env_file "$env_file"
     else
         err "Decryption failed. Wrong passphrase?"
         rm -f "$env_file"
@@ -357,7 +362,7 @@ load_keys() {
 
     # If plaintext exists, use it
     if [[ -f "$env_file" ]]; then
-        source "$env_file"
+        load_env_file "$env_file"
         return 0
     fi
 
@@ -411,45 +416,49 @@ validate_key_format() {
     esac
 }
 
-# Test API key by making a simple call
+# Test API key by making a simple call with the provider's default model
 test_api_key() {
     local provider="$1"
 
-    msg "Testing $provider API key..."
-
-    local test_prompt="Say 'test successful'"
-    local response
-
     case "$provider" in
-        gemini)
-            response=$(call_gemini "$test_prompt" "gemini-1.5-flash" 10 2>&1)
-            ;;
-        claude)
-            response=$(call_claude "$test_prompt" "claude-3-haiku-20240307" 10 2>&1)
-            ;;
-        openai)
-            response=$(call_openai "$test_prompt" "gpt-4o-mini" 10 2>&1)
-            ;;
-        groq)
-            response=$(call_groq "$test_prompt" "llama-3.1-8b-instant" 10 2>&1)
-            ;;
-        xai)
-            response=$(call_xai "$test_prompt" "grok-beta" 10 2>&1)
-            ;;
+        gemini|claude|openai|groq|xai) ;;
         *)
             err "Unknown provider: $provider"
             return 1
             ;;
     esac
 
-    if [[ -n "$response" ]] && ! echo "$response" | grep -qi "error"; then
+    msg "Testing $provider API key..."
+
+    local model max_tokens=64 thinking=""
+    model="$(get_default_model "$provider")"
+
+    # A thinking model answers with nothing when the small budget is spent on
+    # thought: switch thinking off where the model allows it, else leave room
+    if [[ "$provider" == "gemini" ]]; then
+        if [[ "$model" == *2.5-flash* ]]; then
+            thinking=0
+        else
+            max_tokens=2048
+        fi
+    fi
+
+    # Success is a successful request with some text; the text itself may
+    # well contain the word "error"
+    local response="" rc=0 err_file
+    err_file="$(aiwb_mktemp)"
+    response=$(AIWB_GEMINI_THINKING_BUDGET="$thinking" "call_$provider" "Say 'test successful'" "$model" "$max_tokens" 2>"$err_file") || rc=$?
+
+    if [[ $rc -eq 0 && -n "$response" ]]; then
+        rm -f "$err_file"
         success "$provider API key is valid and working"
         return 0
-    else
-        err "$provider API key test failed"
-        debug "Response: $response"
-        return 1
     fi
+
+    err "$provider API key test failed (model: $model)"
+    debug "Response: $response $(cat "$err_file" 2>/dev/null)"
+    rm -f "$err_file"
+    return 1
 }
 
 # ============================================================================

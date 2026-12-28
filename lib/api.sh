@@ -134,7 +134,7 @@ get_api_key() {
 
     # Source env file if exists (overrides environment)
     if [[ -f "$env_file" ]]; then
-        source "$env_file"
+        load_env_file "$env_file"
     fi
 
     # Get key based on provider (checks both file-sourced and environment variables)
@@ -286,9 +286,34 @@ estimate_file_tokens() {
 # API CALLS - GEMINI
 # ============================================================================
 
+# The most output tokens to ask a model for (lib/models.conf)
+max_output_for() {
+    local provider="$1" model="$2"
+    local table="AIWB_MAX_OUTPUT_${provider//[^a-z]/}[@]"
+    local entry pattern tokens
+    for entry in "${!table}"; do
+        read -r pattern tokens <<< "$entry"
+        if [[ "$model" == $pattern ]]; then
+            echo "$tokens"
+            return 0
+        fi
+    done
+    echo "$AIWB_MAX_TOKENS_DEFAULT"
+}
+
+# An answer that stopped at the token limit is incomplete. Say so, and leave a
+# note for the caller (calls run in subshells, so a file, not a variable)
+note_truncation() {
+    local provider="$1" model="$2"
+    warn "The answer from $model was cut off at the output token limit: it is INCOMPLETE"
+    if [[ -n "${AIWB_TRUNCATION_FILE:-}" ]]; then
+        printf '%s %s\n' "$provider" "$model" >> "$AIWB_TRUNCATION_FILE"
+    fi
+}
+
 call_gemini() {
     local prompt="$1"
-    local model="${2:-gemini-2.5-flash}"
+    local model="${2:-$(get_default_model gemini)}"
     local max_tokens="${3:-$AIWB_MAX_TOKENS_DEFAULT}"
     local temperature="${4:-$AIWB_TEMPERATURE_DEFAULT}"
 
@@ -296,7 +321,7 @@ call_gemini() {
     api_key="$(get_api_key gemini)"
     [[ -z "$api_key" ]] && { err "GEMINI_API_KEY not set"; return 1; }
 
-    local url="https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${api_key}"
+    local url="https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent"
 
     # Handle large prompts by using a temp file instead of command-line args
     local request_body
@@ -307,13 +332,17 @@ call_gemini() {
         --rawfile text "$prompt_file" \
         --argjson max "$max_tokens" \
         --argjson temp "$temperature" \
+        --arg think "${AIWB_GEMINI_THINKING_BUDGET:-}" \
         '{
             contents: [{role: "user", parts: [{text: $text}]}],
             generationConfig: {
                 temperature: $temp,
                 maxOutputTokens: $max
             }
-        }')
+        }
+        | if ($think | test("^[0-9]+$"))
+          then .generationConfig.thinkingConfig = {thinkingBudget: ($think | tonumber)}
+          else . end')
     rm -f "$prompt_file"
 
     local response
@@ -326,12 +355,16 @@ call_gemini() {
     echo "$request_body" > "$request_file"
 
     # Use curl with proper output/error separation and make it interruptible
+    local header_file
+    header_file="$(secret_header_file "x-goog-api-key: $api_key")"
+
     set +e  # Temporarily disable exit on error
     curl -fsS \
         --max-time $AIWB_API_TIMEOUT \
         --connect-timeout $AIWB_API_CONNECT_TIMEOUT \
         --no-buffer \
         -H "Content-Type: application/json" \
+        -H @"$header_file" \
         -X POST "$url" \
         -d @"$request_file" \
         -o "$curl_output" \
@@ -345,7 +378,7 @@ call_gemini() {
 
     # Check if interrupted (exit code 130 is SIGINT)
     if [[ $exit_code -eq $AIWB_EXIT_SIGINT ]]; then
-        rm -f "$curl_error" "$curl_output" "$request_file"
+        rm -f "$curl_error" "$curl_output" "$request_file" "$header_file"
         echo "" >&2
         err "Request interrupted by user"
         return 130
@@ -366,13 +399,13 @@ call_gemini() {
             error_code="$exit_code"
         fi
 
-        rm -f "$curl_error" "$curl_output" "$request_file"
+        rm -f "$curl_error" "$curl_output" "$request_file" "$header_file"
         display_api_error "Gemini" "$error_msg" "$response_data" "$model" "$error_code"
         return 1
     fi
 
     response=$(cat "$curl_output" 2>/dev/null || echo "")
-    rm -f "$curl_error" "$curl_output" "$request_file"
+    rm -f "$curl_error" "$curl_output" "$request_file" "$header_file"
 
     # Check for API errors in response
     if echo "$response" | jq -e '.error' >/dev/null 2>&1; then
@@ -385,7 +418,7 @@ call_gemini() {
 
     # Extract text from response
     local text
-    text=$(echo "$response" | jq -r '.candidates[0].content.parts[0].text // empty' 2>/dev/null)
+    text=$(echo "$response" | jq -r '[.candidates[0].content.parts[]? | select(.thought != true) | .text // empty] | join("")' 2>/dev/null)
 
     if [[ -z "$text" ]]; then
         # Check finish reason before treating as error
@@ -395,7 +428,7 @@ call_gemini() {
         # If finish reason is STOP but no text, try alternative extraction paths
         if [[ "$finish_reason" == "STOP" ]]; then
             # Try extracting all parts text (some responses might have multiple parts)
-            text=$(echo "$response" | jq -r '[.candidates[0].content.parts[]? | select(.text != null) | .text] | join("\n")' 2>/dev/null)
+            text=$(echo "$response" | jq -r '[.candidates[0].content.parts[]? | select(.text != null) | .text] | join("")' 2>/dev/null)
         fi
 
         # If still empty, check for actual API error
@@ -429,13 +462,17 @@ call_gemini() {
         fi
     fi
 
+    if [[ "$(echo "$response" | jq -r '.candidates[0].finishReason // ""' 2>/dev/null)" == "MAX_TOKENS" ]]; then
+        note_truncation gemini "$model"
+    fi
+
     echo "$text"
 }
 
 # Stream Gemini response (if supported)
 stream_gemini() {
     local prompt="$1"
-    local model="${2:-gemini-1.5-flash}"
+    local model="${2:-$(get_default_model gemini)}"
 
     # Note: Streaming requires different API endpoint and handling
     # For now, fall back to regular call
@@ -445,7 +482,7 @@ stream_gemini() {
 # Call Gemini with vision support (images)
 call_gemini_vision() {
     local prompt="$1"
-    local model="${2:-gemini-2.0-flash-exp}"
+    local model="${2:-$(get_default_model gemini)}"
     local max_tokens="${3:-$AIWB_MAX_TOKENS_DEFAULT}"
     local temperature="${4:-$AIWB_TEMPERATURE_DEFAULT}"
     shift 4
@@ -455,7 +492,7 @@ call_gemini_vision() {
     api_key="$(get_api_key gemini)"
     [[ -z "$api_key" ]] && { err "GEMINI_API_KEY not set"; return 1; }
 
-    local url="https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${api_key}"
+    local url="https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent"
 
     # Build parts array with text and images
     local parts_json="["
@@ -496,12 +533,16 @@ call_gemini_vision() {
     # Write request body to file to avoid ARG_MAX limits
     echo "$request_body" > "$request_file"
 
+    local header_file
+    header_file="$(secret_header_file "x-goog-api-key: $api_key")"
+
     set +e
     curl -fsS \
         --max-time $AIWB_API_TIMEOUT \
         --connect-timeout $AIWB_API_CONNECT_TIMEOUT \
         --no-buffer \
         -H "Content-Type: application/json" \
+        -H @"$header_file" \
         -X POST "$url" \
         -d @"$request_file" \
         -o "$curl_output" \
@@ -513,7 +554,7 @@ call_gemini_vision() {
     set -e
 
     if [[ $exit_code -eq $AIWB_EXIT_SIGINT ]]; then
-        rm -f "$curl_error" "$curl_output" "$request_file"
+        rm -f "$curl_error" "$curl_output" "$request_file" "$header_file"
         echo "" >&2
         err "Request interrupted by user"
         return 130
@@ -532,13 +573,13 @@ call_gemini_vision() {
             error_code="$exit_code"
         fi
 
-        rm -f "$curl_error" "$curl_output" "$request_file"
+        rm -f "$curl_error" "$curl_output" "$request_file" "$header_file"
         display_api_error "Gemini Vision" "$error_msg" "$response_data" "$model" "$error_code"
         return 1
     fi
 
     response=$(cat "$curl_output" 2>/dev/null || echo "")
-    rm -f "$curl_error" "$curl_output" "$request_file"
+    rm -f "$curl_error" "$curl_output" "$request_file" "$header_file"
 
     if echo "$response" | jq -e '.error' >/dev/null 2>&1; then
         local api_error_msg api_error_code
@@ -549,7 +590,7 @@ call_gemini_vision() {
     fi
 
     local text
-    text=$(echo "$response" | jq -r '.candidates[0].content.parts[0].text // empty' 2>/dev/null)
+    text=$(echo "$response" | jq -r '[.candidates[0].content.parts[]? | select(.thought != true) | .text // empty] | join("")' 2>/dev/null)
 
     if [[ -z "$text" ]]; then
         # Check finish reason before treating as error
@@ -559,7 +600,7 @@ call_gemini_vision() {
         # If finish reason is STOP but no text, try alternative extraction paths
         if [[ "$finish_reason" == "STOP" ]]; then
             # Try extracting all parts text (some responses might have multiple parts)
-            text=$(echo "$response" | jq -r '[.candidates[0].content.parts[]? | select(.text != null) | .text] | join("\n")' 2>/dev/null)
+            text=$(echo "$response" | jq -r '[.candidates[0].content.parts[]? | select(.text != null) | .text] | join("")' 2>/dev/null)
         fi
 
         # If still empty, check for actual API error
@@ -593,6 +634,10 @@ call_gemini_vision() {
         fi
     fi
 
+    if [[ "$(echo "$response" | jq -r '.candidates[0].finishReason // ""' 2>/dev/null)" == "MAX_TOKENS" ]]; then
+        note_truncation gemini "$model"
+    fi
+
     echo "$text"
 }
 
@@ -602,8 +647,8 @@ call_gemini_vision() {
 
 call_claude() {
     local prompt="$1"
-    local model="${2:-claude-3-haiku-20240307}"
-    local max_tokens="${3:-4096}"  # Claude 3 Haiku max is 4096
+    local model="${2:-$(get_default_model claude)}"
+    local max_tokens="${3:-$(max_output_for claude "$model")}"
     local temperature="${4:-$AIWB_TEMPERATURE_DEFAULT}"
 
     local api_key
@@ -621,11 +666,9 @@ call_claude() {
         --arg model "$model" \
         --rawfile content "$prompt_file" \
         --argjson max "$max_tokens" \
-        --argjson temp "$temperature" \
         '{
             model: $model,
             max_tokens: $max,
-            temperature: $temp,
             messages: [{role: "user", content: $content}]
         }')
     rm -f "$prompt_file"
@@ -640,12 +683,15 @@ call_claude() {
     echo "$request_body" > "$request_file"
 
     # Use curl with proper output/error separation and make it interruptible
+    local header_file
+    header_file="$(secret_header_file "x-api-key: $api_key")"
+
     set +e  # Temporarily disable exit on error
     curl -sS "$url" \
         --max-time $AIWB_API_TIMEOUT \
         --connect-timeout $AIWB_API_CONNECT_TIMEOUT \
         --no-buffer \
-        -H "x-api-key: $api_key" \
+        -H @"$header_file" \
         -H "anthropic-version: 2023-06-01" \
         -H "content-type: application/json" \
         -d @"$request_file" \
@@ -660,7 +706,7 @@ call_claude() {
 
     # Check if interrupted (exit code 130 is SIGINT)
     if [[ $exit_code -eq $AIWB_EXIT_SIGINT ]]; then
-        rm -f "$curl_error" "$curl_output" "$request_file"
+        rm -f "$curl_error" "$curl_output" "$request_file" "$header_file"
         echo "" >&2
         err "Request interrupted by user"
         return 130
@@ -671,13 +717,13 @@ call_claude() {
         local error_msg
         error_msg=$(cat "$curl_error" 2>/dev/null || echo "Curl failed with exit code $exit_code")
         local response_data=$(cat "$curl_output" 2>/dev/null || echo "")
-        rm -f "$curl_error" "$curl_output" "$request_file"
+        rm -f "$curl_error" "$curl_output" "$request_file" "$header_file"
         display_api_error "Claude" "$error_msg" "$response_data" "$model" "$exit_code"
         return 1
     fi
 
     response=$(cat "$curl_output" 2>/dev/null || echo "")
-    rm -f "$curl_error" "$curl_output" "$request_file"
+    rm -f "$curl_error" "$curl_output" "$request_file" "$header_file"
 
     # Check for API errors in response
     if echo "$response" | jq -e '.error' >/dev/null 2>&1; then
@@ -692,7 +738,7 @@ call_claude() {
 
     # Extract text from response
     local text
-    text=$(echo "$response" | jq -r '.content[0].text // empty' 2>/dev/null)
+    text=$(echo "$response" | jq -r '[.content[]? | select(.type == "text" or .type == null) | .text // empty] | join("")' 2>/dev/null)
 
     if [[ -z "$text" ]]; then
         # Try extracting from all content blocks
@@ -716,14 +762,18 @@ call_claude() {
         fi
     fi
 
+    if [[ "$(echo "$response" | jq -r '.stop_reason // ""' 2>/dev/null)" == "max_tokens" ]]; then
+        note_truncation claude "$model"
+    fi
+
     echo "$text"
 }
 
 # Call Claude with vision support (images)
 call_claude_vision() {
     local prompt="$1"
-    local model="${2:-claude-3-5-sonnet-20240620}"
-    local max_tokens="${3:-4096}"
+    local model="${2:-$(get_default_model claude)}"
+    local max_tokens="${3:-$(max_output_for claude "$model")}"
     local temperature="${4:-$AIWB_TEMPERATURE_DEFAULT}"
     shift 4
     local image_files=("$@")  # Remaining args are image file paths
@@ -760,11 +810,9 @@ call_claude_vision() {
         --arg model "$model" \
         --argjson content "$content_json" \
         --argjson max "$max_tokens" \
-        --argjson temp "$temperature" \
         '{
             model: $model,
             max_tokens: $max,
-            temperature: $temp,
             messages: [{role: "user", content: $content}]
         }')
 
@@ -777,12 +825,15 @@ call_claude_vision() {
     # Write request body to file to avoid ARG_MAX limits
     echo "$request_body" > "$request_file"
 
+    local header_file
+    header_file="$(secret_header_file "x-api-key: $api_key")"
+
     set +e
     curl -sS "$url" \
         --max-time $AIWB_API_TIMEOUT \
         --connect-timeout $AIWB_API_CONNECT_TIMEOUT \
         --no-buffer \
-        -H "x-api-key: $api_key" \
+        -H @"$header_file" \
         -H "anthropic-version: 2023-06-01" \
         -H "content-type: application/json" \
         -d @"$request_file" \
@@ -795,7 +846,7 @@ call_claude_vision() {
     set -e
 
     if [[ $exit_code -eq $AIWB_EXIT_SIGINT ]]; then
-        rm -f "$curl_error" "$curl_output" "$request_file"
+        rm -f "$curl_error" "$curl_output" "$request_file" "$header_file"
         echo "" >&2
         err "Request interrupted by user"
         return 130
@@ -805,13 +856,13 @@ call_claude_vision() {
         local error_msg
         error_msg=$(cat "$curl_error" 2>/dev/null || echo "Curl failed with exit code $exit_code")
         local response_data=$(cat "$curl_output" 2>/dev/null || echo "")
-        rm -f "$curl_error" "$curl_output" "$request_file"
+        rm -f "$curl_error" "$curl_output" "$request_file" "$header_file"
         display_api_error "Claude Vision" "$error_msg" "$response_data" "$model" "$exit_code"
         return 1
     fi
 
     response=$(cat "$curl_output" 2>/dev/null || echo "")
-    rm -f "$curl_error" "$curl_output" "$request_file"
+    rm -f "$curl_error" "$curl_output" "$request_file" "$header_file"
 
     if echo "$response" | jq -e '.error' >/dev/null 2>&1; then
         local api_error_type api_error_msg api_error_code
@@ -824,7 +875,7 @@ call_claude_vision() {
     fi
 
     local text
-    text=$(echo "$response" | jq -r '.content[0].text // empty' 2>/dev/null)
+    text=$(echo "$response" | jq -r '[.content[]? | select(.type == "text" or .type == null) | .text // empty] | join("")' 2>/dev/null)
 
     if [[ -z "$text" ]]; then
         # Try extracting from all content blocks
@@ -848,6 +899,10 @@ call_claude_vision() {
         fi
     fi
 
+    if [[ "$(echo "$response" | jq -r '.stop_reason // ""' 2>/dev/null)" == "max_tokens" ]]; then
+        note_truncation claude "$model"
+    fi
+
     echo "$text"
 }
 
@@ -857,7 +912,7 @@ call_claude_vision() {
 
 call_openai() {
     local prompt="$1"
-    local model="${2:-gpt-4o-mini}"
+    local model="${2:-$(get_default_model openai)}"
     local max_tokens="${3:-$AIWB_MAX_TOKENS_DEFAULT}"
     local temperature="${4:-$AIWB_TEMPERATURE_DEFAULT}"
 
@@ -895,12 +950,15 @@ call_openai() {
     echo "$request_body" > "$request_file"
 
     # Use curl with proper output/error separation and make it interruptible
+    local header_file
+    header_file="$(secret_header_file "Authorization: Bearer $api_key")"
+
     set +e  # Temporarily disable exit on error
     curl -fsS "$url" \
         --max-time $AIWB_API_TIMEOUT \
         --connect-timeout $AIWB_API_CONNECT_TIMEOUT \
         --no-buffer \
-        -H "Authorization: Bearer $api_key" \
+        -H @"$header_file" \
         -H "Content-Type: application/json" \
         -d @"$request_file" \
         -o "$curl_output" \
@@ -914,7 +972,7 @@ call_openai() {
 
     # Check if interrupted (exit code 130 is SIGINT)
     if [[ $exit_code -eq $AIWB_EXIT_SIGINT ]]; then
-        rm -f "$curl_error" "$curl_output" "$request_file"
+        rm -f "$curl_error" "$curl_output" "$request_file" "$header_file"
         echo "" >&2
         err "Request interrupted by user"
         return 130
@@ -939,7 +997,7 @@ Possible reasons:
   - The model hasn't been released yet
   - You don't have access to this model with your API key
 
-Available OpenAI models: gpt-4o, gpt-4o-mini, gpt-4-turbo, o1, o1-mini, o1-preview, o3, o3-mini, o3-pro"
+Models AIWB offers for OpenAI: $(get_available_models openai)"
             fi
         else
             # Fallback to curl error if no JSON error
@@ -947,13 +1005,13 @@ Available OpenAI models: gpt-4o, gpt-4o-mini, gpt-4-turbo, o1, o1-mini, o1-previ
             error_code="$exit_code"
         fi
 
-        rm -f "$curl_error" "$curl_output" "$request_file"
+        rm -f "$curl_error" "$curl_output" "$request_file" "$header_file"
         display_api_error "OpenAI" "$error_msg" "$response_data" "$model" "$error_code"
         return 1
     fi
 
     response=$(cat "$curl_output" 2>/dev/null || echo "")
-    rm -f "$curl_error" "$curl_output" "$request_file"
+    rm -f "$curl_error" "$curl_output" "$request_file" "$header_file"
 
     # Check for API errors in response (even with 200 status)
     if echo "$response" | jq -e '.error' >/dev/null 2>&1; then
@@ -991,6 +1049,10 @@ Available OpenAI models: gpt-4o, gpt-4o-mini, gpt-4-turbo, o1, o1-mini, o1-previ
         fi
     fi
 
+    if [[ "$(echo "$response" | jq -r '.choices[0].finish_reason // ""' 2>/dev/null)" == "length" ]]; then
+        note_truncation openai "$model"
+    fi
+
     echo "$text"
 }
 
@@ -1000,7 +1062,7 @@ Available OpenAI models: gpt-4o, gpt-4o-mini, gpt-4-turbo, o1, o1-mini, o1-previ
 
 call_groq() {
     local prompt="$1"
-    local model="${2:-llama-3.3-70b-versatile}"
+    local model="${2:-$(get_default_model groq)}"
     local max_tokens="${3:-$AIWB_MAX_TOKENS_DEFAULT}"
     local temperature="${4:-$AIWB_TEMPERATURE_DEFAULT}"
 
@@ -1038,12 +1100,15 @@ call_groq() {
     echo "$request_body" > "$request_file"
 
     # Use curl with proper output/error separation and make it interruptible
+    local header_file
+    header_file="$(secret_header_file "Authorization: Bearer $api_key")"
+
     set +e  # Temporarily disable exit on error
     curl -fsS "$url" \
         --max-time $AIWB_API_TIMEOUT \
         --connect-timeout $AIWB_API_CONNECT_TIMEOUT \
         --no-buffer \
-        -H "Authorization: Bearer $api_key" \
+        -H @"$header_file" \
         -H "Content-Type: application/json" \
         -d @"$request_file" \
         -o "$curl_output" \
@@ -1057,7 +1122,7 @@ call_groq() {
 
     # Check if interrupted (exit code 130 is SIGINT)
     if [[ $exit_code -eq $AIWB_EXIT_SIGINT ]]; then
-        rm -f "$curl_error" "$curl_output" "$request_file"
+        rm -f "$curl_error" "$curl_output" "$request_file" "$header_file"
         echo "" >&2
         err "Request interrupted by user"
         return 130
@@ -1078,13 +1143,13 @@ call_groq() {
             error_code="$exit_code"
         fi
 
-        rm -f "$curl_error" "$curl_output" "$request_file"
+        rm -f "$curl_error" "$curl_output" "$request_file" "$header_file"
         display_api_error "Groq" "$error_msg" "$response_data" "$model" "$error_code"
         return 1
     fi
 
     response=$(cat "$curl_output" 2>/dev/null || echo "")
-    rm -f "$curl_error" "$curl_output" "$request_file"
+    rm -f "$curl_error" "$curl_output" "$request_file" "$header_file"
 
     # Validate JSON response
     if ! validate_json "$response"; then
@@ -1127,6 +1192,10 @@ call_groq() {
         fi
     fi
 
+    if [[ "$(echo "$response" | jq -r '.choices[0].finish_reason // ""' 2>/dev/null)" == "length" ]]; then
+        note_truncation groq "$model"
+    fi
+
     echo "$text"
 }
 
@@ -1136,7 +1205,7 @@ call_groq() {
 
 call_xai() {
     local prompt="$1"
-    local model="${2:-grok-beta}"
+    local model="${2:-$(get_default_model xai)}"
     local max_tokens="${3:-$AIWB_MAX_TOKENS_DEFAULT}"
     local temperature="${4:-$AIWB_TEMPERATURE_DEFAULT}"
 
@@ -1174,12 +1243,15 @@ call_xai() {
     echo "$request_body" > "$request_file"
 
     # Use curl with proper output/error separation and make it interruptible
+    local header_file
+    header_file="$(secret_header_file "Authorization: Bearer $api_key")"
+
     set +e  # Temporarily disable exit on error
     curl -fsS "$url" \
         --max-time $AIWB_API_TIMEOUT \
         --connect-timeout $AIWB_API_CONNECT_TIMEOUT \
         --no-buffer \
-        -H "Authorization: Bearer $api_key" \
+        -H @"$header_file" \
         -H "Content-Type: application/json" \
         -d @"$request_file" \
         -o "$curl_output" \
@@ -1193,7 +1265,7 @@ call_xai() {
 
     # Check if interrupted (exit code 130 is SIGINT)
     if [[ $exit_code -eq $AIWB_EXIT_SIGINT ]]; then
-        rm -f "$curl_error" "$curl_output" "$request_file"
+        rm -f "$curl_error" "$curl_output" "$request_file" "$header_file"
         echo "" >&2
         err "Request interrupted by user"
         return 130
@@ -1214,13 +1286,13 @@ call_xai() {
             error_code="$exit_code"
         fi
 
-        rm -f "$curl_error" "$curl_output" "$request_file"
+        rm -f "$curl_error" "$curl_output" "$request_file" "$header_file"
         display_api_error "xAI (Grok)" "$error_msg" "$response_data" "$model" "$error_code"
         return 1
     fi
 
     response=$(cat "$curl_output" 2>/dev/null || echo "")
-    rm -f "$curl_error" "$curl_output" "$request_file"
+    rm -f "$curl_error" "$curl_output" "$request_file" "$header_file"
 
     # Validate JSON response
     if ! validate_json "$response"; then
@@ -1263,6 +1335,10 @@ call_xai() {
         fi
     fi
 
+    if [[ "$(echo "$response" | jq -r '.choices[0].finish_reason // ""' 2>/dev/null)" == "length" ]]; then
+        note_truncation xai "$model"
+    fi
+
     echo "$text"
 }
 
@@ -1272,7 +1348,7 @@ call_xai() {
 
 call_ollama() {
     local prompt="$1"
-    local model="${2:-llama3.2:latest}"
+    local model="${2:-$(get_default_model ollama)}"
     local endpoint="${OLLAMA_ENDPOINT:-http://localhost:11434}"
 
     if ! have ollama && ! curl -fsS "$endpoint" >/dev/null 2>&1; then
@@ -1382,6 +1458,26 @@ call_ollama() {
 # UNIFIED API CALL
 # ============================================================================
 
+# The API model id for a provider. Gemini and Claude names are accepted with or
+# without the provider prefix ("2.5-flash" or "gemini-2.5-flash"); callers such
+# as Clide pass the full id, older configs hold the short one.
+normalize_model() {
+    local provider="$1" model="$2"
+
+    case "$provider" in
+        gemini|claude)
+            [[ -z "$model" ]] && return 0
+            while [[ "$model" == "${provider}-"* ]]; do
+                model="${model#"${provider}-"}"
+            done
+            echo "${provider}-${model}"
+            ;;
+        *)
+            echo "$model"
+            ;;
+    esac
+}
+
 # Call API based on configured provider
 call_api() {
     local prompt="$1"
@@ -1389,31 +1485,19 @@ call_api() {
     local model="${3:-$(config_get model_name)}"
     local max_tokens="${4:-}"
 
-    # Set appropriate max_tokens based on provider/model if not specified
+    # Unless the caller asked for less, the model's own limit (lib/models.conf)
     if [[ -z "$max_tokens" ]]; then
-        case "$provider" in
-            claude)
-                # Claude 3 Haiku has 4096 max, Sonnet/Opus have 8192
-                if [[ "$model" == *"haiku"* ]]; then
-                    max_tokens=4096
-                else
-                    max_tokens=8192
-                fi
-                ;;
-            *)
-                max_tokens=$AIWB_MAX_TOKENS_DEFAULT
-                ;;
-        esac
+        max_tokens="$(max_output_for "$provider" "$(normalize_model "$provider" "$model")")"
     fi
 
     debug "Calling $provider API with model $model (max_tokens: $max_tokens)"
 
     case "$provider" in
         gemini)
-            call_gemini "$prompt" "gemini-${model}" "$max_tokens"
+            call_gemini "$prompt" "$(normalize_model gemini "$model")" "$max_tokens"
             ;;
         claude)
-            call_claude "$prompt" "claude-${model}" "$max_tokens"
+            call_claude "$prompt" "$(normalize_model claude "$model")" "$max_tokens"
             ;;
         openai)
             call_openai "$prompt" "$model" "$max_tokens"
@@ -1444,31 +1528,19 @@ call_api_with_images() {
     shift 4
     local image_files=("$@")
 
-    # Set appropriate max_tokens based on provider/model if not specified
+    # Unless the caller asked for less, the model's own limit (lib/models.conf)
     if [[ -z "$max_tokens" ]]; then
-        case "$provider" in
-            claude)
-                # Claude 3 Haiku has 4096 max, Sonnet/Opus have 8192
-                if [[ "$model" == *"haiku"* ]]; then
-                    max_tokens=4096
-                else
-                    max_tokens=8192
-                fi
-                ;;
-            *)
-                max_tokens=$AIWB_MAX_TOKENS_DEFAULT
-                ;;
-        esac
+        max_tokens="$(max_output_for "$provider" "$(normalize_model "$provider" "$model")")"
     fi
 
     debug "Calling $provider API with vision support, model $model (max_tokens: $max_tokens, images: ${#image_files[@]})"
 
     case "$provider" in
         gemini)
-            call_gemini_vision "$prompt" "gemini-${model}" "$max_tokens" 0.2 "${image_files[@]}"
+            call_gemini_vision "$prompt" "$(normalize_model gemini "$model")" "$max_tokens" 0.2 "${image_files[@]}"
             ;;
         claude)
-            call_claude_vision "$prompt" "claude-${model}" "$max_tokens" 0.2 "${image_files[@]}"
+            call_claude_vision "$prompt" "$(normalize_model claude "$model")" "$max_tokens" 0.2 "${image_files[@]}"
             ;;
         openai)
             # TODO: Add OpenAI vision support
@@ -1507,92 +1579,17 @@ get_pricing() {
     local model="$2"
     local token_type="${3:-input}"  # input or output
 
-    # Pricing as of 2025 (updated with latest models from working_code_models_14.11.txt)
-    case "$provider" in
-        gemini)
-            case "$model" in
-                *2.5-flash-lite*|*flash-2.5-lite*) [[ "$token_type" == "input" ]] && echo "0.10" || echo "0.40" ;;
-                *2.5-flash*|*flash-2.5*)           [[ "$token_type" == "input" ]] && echo "0.30" || echo "2.50" ;;
-                *2.5-pro*|*pro-2.5*)               [[ "$token_type" == "input" ]] && echo "1.25" || echo "10.00" ;;
-                *2.0-flash-lite*|*flash-2.0-lite*) [[ "$token_type" == "input" ]] && echo "0.075" || echo "0.30" ;;
-                *2.0-flash-001*|*flash-2.0-001*)   [[ "$token_type" == "input" ]] && echo "0.075" || echo "0.30" ;;
-                *flash*)                           [[ "$token_type" == "input" ]] && echo "0.075" || echo "0.30" ;;
-                *pro*)                             [[ "$token_type" == "input" ]] && echo "1.25" || echo "5.00" ;;
-                *) echo "0.30" ;;
-            esac
-            ;;
-        claude)
-            case "$model" in
-                *haiku-4-5*|*4-5-haiku*)             [[ "$token_type" == "input" ]] && echo "1.00" || echo "5.00" ;;
-                *haiku*)                             [[ "$token_type" == "input" ]] && echo "0.25" || echo "1.25" ;;
-                *sonnet-4-5*|*4-5-sonnet*)           [[ "$token_type" == "input" ]] && echo "3.00" || echo "15.00" ;;
-                *sonnet-4*|*4-sonnet*)               [[ "$token_type" == "input" ]] && echo "3.00" || echo "15.00" ;;
-                *3-7-sonnet*)                        [[ "$token_type" == "input" ]] && echo "3.00" || echo "15.00" ;;
-                *sonnet*)                            [[ "$token_type" == "input" ]] && echo "3.00" || echo "15.00" ;;
-                *opus-4-1*|*4-1-opus*)               [[ "$token_type" == "input" ]] && echo "15.00" || echo "75.00" ;;
-                *opus-4*|*4-opus*)                   [[ "$token_type" == "input" ]] && echo "15.00" || echo "75.00" ;;
-                *opus*)                              [[ "$token_type" == "input" ]] && echo "15.00" || echo "75.00" ;;
-                *) echo "3.00" ;;
-            esac
-            ;;
-        openai)
-            case "$model" in
-                *gpt-5.1*)     [[ "$token_type" == "input" ]] && echo "3.00" || echo "12.00" ;;
-                *gpt-5-pro*)   [[ "$token_type" == "input" ]] && echo "2.50" || echo "10.00" ;;
-                *gpt-5-mini*)  [[ "$token_type" == "input" ]] && echo "0.20" || echo "0.80" ;;
-                *gpt-5-nano*)  [[ "$token_type" == "input" ]] && echo "0.10" || echo "0.40" ;;
-                *gpt-5*)       [[ "$token_type" == "input" ]] && echo "2.50" || echo "10.00" ;;
-                *gpt-4.1*)     [[ "$token_type" == "input" ]] && echo "2.50" || echo "10.00" ;;
-                *gpt-4o-mini*) [[ "$token_type" == "input" ]] && echo "0.15" || echo "0.60" ;;
-                *gpt-4o*)      [[ "$token_type" == "input" ]] && echo "2.50" || echo "10.00" ;;
-                *gpt-4*)       [[ "$token_type" == "input" ]] && echo "2.50" || echo "10.00" ;;
-                *gpt-3.5*)     [[ "$token_type" == "input" ]] && echo "0.50" || echo "1.50" ;;
-                *codex*)       [[ "$token_type" == "input" ]] && echo "0.30" || echo "1.20" ;;
-                *o3*)          [[ "$token_type" == "input" ]] && echo "2.50" || echo "10.00" ;;
-                *o1*)          [[ "$token_type" == "input" ]] && echo "2.50" || echo "10.00" ;;
-                *) echo "0.15" ;;
-            esac
-            ;;
-        groq)
-            # Groq pricing for available models (updated with new models)
-            case "$model" in
-                *gpt-oss-120b*)     [[ "$token_type" == "input" ]] && echo "0.10" || echo "0.15" ;;
-                *gpt-oss-20b*)      [[ "$token_type" == "input" ]] && echo "0.05" || echo "0.08" ;;
-                *compound-min*)     [[ "$token_type" == "input" ]] && echo "0.05" || echo "0.08" ;;
-                *llama-4-maverick*) [[ "$token_type" == "input" ]] && echo "0.50" || echo "0.77" ;;
-                *llama-4-scout*)    [[ "$token_type" == "input" ]] && echo "0.11" || echo "0.34" ;;
-                *llama-3.3-70b*)    [[ "$token_type" == "input" ]] && echo "0.059" || echo "0.079" ;;
-                *llama-3.2*)        [[ "$token_type" == "input" ]] && echo "0.005" || echo "0.008" ;;
-                *llama-3.1-70b*)    [[ "$token_type" == "input" ]] && echo "0.059" || echo "0.079" ;;
-                *llama-3.1-8b*)     [[ "$token_type" == "input" ]] && echo "0.005" || echo "0.008" ;;
-                *mixtral*)          [[ "$token_type" == "input" ]] && echo "0.024" || echo "0.024" ;;
-                *gemma*)            [[ "$token_type" == "input" ]] && echo "0.005" || echo "0.008" ;;
-                *) echo "0.05" ;;
-            esac
-            ;;
-        xai)
-            # xAI Grok pricing (as of January 2025 - updated with official models)
-            case "$model" in
-                *grok-4-0709*)              [[ "$token_type" == "input" ]] && echo "5.00" || echo "15.00" ;;
-                *grok-4-fast-reasoning*)    [[ "$token_type" == "input" ]] && echo "5.00" || echo "15.00" ;;
-                *grok-4-fast-non-reasoning*)[[ "$token_type" == "input" ]] && echo "3.00" || echo "10.00" ;;
-                *grok-4*)                   [[ "$token_type" == "input" ]] && echo "5.00" || echo "15.00" ;;
-                *grok-3-mini*)              [[ "$token_type" == "input" ]] && echo "0.30" || echo "0.50" ;;
-                *grok-3*)                   [[ "$token_type" == "input" ]] && echo "3.00" || echo "15.00" ;;
-                *grok-code-fast*)           [[ "$token_type" == "input" ]] && echo "3.00" || echo "15.00" ;;
-                *grok-2-vision*)            [[ "$token_type" == "input" ]] && echo "2.00" || echo "10.00" ;;
-                *grok-2*)                   [[ "$token_type" == "input" ]] && echo "2.00" || echo "10.00" ;;
-                *grok-beta*)                [[ "$token_type" == "input" ]] && echo "5.00" || echo "15.00" ;;
-                *) echo "5.00" ;;
-            esac
-            ;;
-        ollama)
-            echo "0"  # Local, no cost
-            ;;
-        *)
-            echo "0"
-            ;;
-    esac
+    # The price table is in lib/models.conf; unknown providers and ollama are free
+    local table="AIWB_PRICES_${provider//[^a-z]/}[@]"
+    local entry pattern input output
+    for entry in "${!table}"; do
+        read -r pattern input output <<< "$entry"
+        if [[ "$model" == $pattern ]]; then
+            [[ "$token_type" == "input" ]] && echo "$input" || echo "$output"
+            return 0
+        fi
+    done
+    echo "0"
 }
 
 # Calculate cost

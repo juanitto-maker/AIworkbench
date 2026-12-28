@@ -1,3 +1,5 @@
+> **Legacy.** These helper scripts are kept for reference only. `install.sh` no longer copies them onto the PATH, and they still name retired models. Use `aiwb`, and keep keys in `~/.aiwb/.aiwb.env`.
+
 # Bin-Edit Scripts
 
 This directory contains helper scripts for AIworkbench (AIWB) internal operations. These scripts support various workflows, task management, and AI provider interactions.

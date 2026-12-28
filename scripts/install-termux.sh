@@ -55,7 +55,7 @@ chmod +x $PREFIX/bin/aiwb
 
 # Copy libraries
 mkdir -p $PREFIX/bin/lib
-cp -f lib/*.sh $PREFIX/bin/lib/
+cp -f lib/*.sh lib/*.conf $PREFIX/bin/lib/
 chmod +x $PREFIX/bin/lib/*.sh
 
 echo "✓ Installation complete"
@@ -91,7 +91,7 @@ if [ ! -f ~/.aiwb/config.json ]; then
   "version": "2.0.0",
   "workspace": "/storage/emulated/0/aiwb",
   "model_provider": "gemini",
-  "model_name": "gemini-2.0-flash-exp"
+  "model_name": "gemini-2.5-flash"
 }
 JSON
     echo "✓ Config created"

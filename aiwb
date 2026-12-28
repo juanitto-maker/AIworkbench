@@ -151,6 +151,10 @@ initialize() {
     load_session
     debug "After load_session..."
 
+    migrate_model_config || true
+    # the swarm settings were read when the library was sourced
+    declare -F swarm_init >/dev/null && swarm_init
+
     debug "About to load keys..."
     load_keys || true
     debug "After load keys..."
@@ -225,7 +229,7 @@ STANDARD COMMANDS:
   chat                 Interactive chat mode
   generate <task>      Generate for a task
   verify <task>        Verify/review content
-  refine <task>        Multi-iteration loop
+  refine <task> [n]    Generate, verify and refine (up to n rounds, default 2)
 
 CONFIGURATION:
   keys                 Manage API keys
@@ -1237,11 +1241,20 @@ cmd_generate() {
     fi
 
     local output
+    local gen_rc=0
+    local gen_started=$SECONDS
+    MODE_LAST_OUTPUT_FILE=""
+    truncation_reset
     # Use vision API if we have images
     if [[ ${#context_images[@]} -gt 0 ]]; then
-        output=$(call_api_with_images "$final_prompt" "$provider" "$model" "" "${context_images[@]}")
+        output=$(call_api_with_images "$final_prompt" "$provider" "$model" "" "${context_images[@]}") || gen_rc=$?
     else
-        output=$(call_api "$final_prompt" "$provider" "$model")
+        output=$(call_api "$final_prompt" "$provider" "$model") || gen_rc=$?
+    fi
+
+    if [[ $gen_rc -ne 0 ]]; then
+        err "Generation failed - nothing was saved"
+        return $gen_rc
     fi
 
     # Save output
@@ -1251,8 +1264,14 @@ cmd_generate() {
     output_file="$output_dir/${task}_$(date +%Y%m%d_%H%M%S).md"
 
     echo "$output" > "$output_file"
+    MODE_LAST_OUTPUT_FILE="$output_file"
+    MODE_LAST_GEN_SECONDS=$((SECONDS - gen_started))
 
     success "Generated content saved to: $output_file"
+    if truncation_seen; then
+        mark_truncation "$output_file" true
+        warn "This output is incomplete (marker: $output_file.truncated)"
+    fi
 
     # Show preview
     echo ""
@@ -1263,7 +1282,7 @@ cmd_generate() {
     fi
 
     # Track usage
-    track_usage "$provider" "$model" "$prompt" "$output"
+    track_usage "$provider" "$model" "$final_prompt" "$output"
 }
 
 # Estimate task cost
@@ -1352,7 +1371,7 @@ cmd_verify() {
 
     # Find latest output for task
     local latest
-    latest=$(find "$output_dir" -name "${task}_*.md" -type f 2>/dev/null | sort -r | head -1)
+    latest=$(find "$output_dir" -name "${task}_*.md" ! -name "*.feedback.md" ! -name "*.iter*.md" -type f 2>/dev/null | sort -r | head -1)
 
     if [[ -z "$latest" ]]; then
         err "No generated output found for task: $task"
@@ -1380,31 +1399,42 @@ Analyze for:
 
 Provide specific, actionable feedback."
 
-    # Use different provider for verification if available
-    local gen_provider verify_provider
+    # Use the reviewer chosen in the Check menu, else a different provider
+    # from the generator if available
+    local gen_provider verify_provider verify_model=""
     gen_provider="$(config_get model_provider)"
 
-    case "$gen_provider" in
-        gemini) verify_provider="claude" ;;
-        claude) verify_provider="gemini" ;;
-        *) verify_provider="$gen_provider" ;;
-    esac
-
-    if has_api_key "$verify_provider"; then
-        msg "Using $verify_provider for verification (cross-provider review)"
+    if [[ -n "${MODE_CHECK_PROVIDER:-}" && "$MODE_CHECK_PROVIDER" != "auto" ]]; then
+        verify_provider="$MODE_CHECK_PROVIDER"
+        verify_model="${MODE_CHECK_MODEL:-}"
+        msg "Using your configured reviewer ($verify_provider)"
     else
-        verify_provider="$gen_provider"
-        msg "Using $gen_provider for verification"
+        case "$gen_provider" in
+            gemini) verify_provider="claude" ;;
+            claude) verify_provider="gemini" ;;
+            *) verify_provider="$gen_provider" ;;
+        esac
+
+        if has_api_key "$verify_provider"; then
+            msg "Using $verify_provider for verification (cross-provider review)"
+        else
+            verify_provider="$gen_provider"
+            msg "Using $gen_provider for verification"
+        fi
     fi
 
     # Get model
-    local verify_model
-    verify_model=$(get_default_model "$verify_provider")
+    if [[ -z "$verify_model" || "$verify_model" == "auto" ]]; then
+        verify_model=$(get_default_model "$verify_provider")
+    fi
 
     # Call verifier
     echo ""
     local feedback
-    feedback=$(call_api "$prompt" "$verify_provider" "$verify_model")
+    if ! feedback=$(call_api "$prompt" "$verify_provider" "$verify_model"); then
+        err "Verification failed"
+        return 1
+    fi
 
     # Display feedback
     echo ""
@@ -1420,45 +1450,64 @@ Provide specific, actionable feedback."
     success "Feedback saved to: $feedback_file"
 }
 
-# Automated Generator-Verifier loop
+# Automated Generator-Verifier loop: generate, then verify and refine until the
+# reviewer passes the result or the rounds are used up
 cmd_refine() {
     local task="${1:-$(config_get current_task)}"
     [[ -z "$task" ]] && task="inbox"
 
-    local iterations="${2:-3}"
+    local rounds="${2:-$MODE_ITERATIONS_DEFAULT}"
+    if [[ ! "$rounds" =~ ^[0-9]+$ ]]; then
+        err "Usage: aiwb refine [task] [rounds]"
+        return 1
+    fi
 
     ui_header "Auto-Refine: $task"
 
-    msg "Running Generator-Verifier loop for $iterations iterations..."
+    msg "Generate, then verify and refine for up to $rounds round(s)..."
     echo ""
 
-    for ((i=1; i<=iterations; i++)); do
-        msg "Iteration $i/$iterations"
-        echo ""
+    MODE_LAST_OUTPUT_FILE=""
+    cmd_generate "$task" || return $?
+    # Empty when the generation was cancelled at the cost question
+    [[ -z "$MODE_LAST_OUTPUT_FILE" || "$rounds" -eq 0 ]] && return 0
 
-        # Generate
-        ui_style "→ Generating..." "cyan"
-        cmd_generate "$task" || break
+    local workspace final_prompt
+    workspace="$(get_workspace)"
+    final_prompt=$(build_prompt_with_context "$(cat "$workspace/tasks/${task}.prompt.md")" "false")
 
-        # Verify
-        echo ""
-        ui_style "→ Verifying..." "magenta"
-        cmd_verify "$task" || break
+    local gen_provider gen_model check_provider check_model=""
+    gen_provider="$(config_get model_provider)"
+    gen_model="$(config_get model_name)"
 
-        # If not last iteration, update prompt with feedback
-        if ((i < iterations)); then
-            echo ""
-            if ui_confirm "Continue to next iteration?"; then
-                # TODO: Incorporate feedback into prompt
-                sleep 1
-            else
-                break
-            fi
-        fi
-    done
+    if [[ -n "$MODE_CHECK_PROVIDER" && "$MODE_CHECK_PROVIDER" != "auto" ]]; then
+        check_provider="$MODE_CHECK_PROVIDER"
+        check_model="$MODE_CHECK_MODEL"
+    else
+        check_provider=$(resolve_auto_verifier "$gen_provider")
+    fi
+    if [[ -z "$check_model" || "$check_model" == "auto" ]]; then
+        check_model=$(get_default_model "$check_provider")
+    fi
 
     echo ""
-    success "Refinement complete!"
+    if ! ui_confirm "Review with $check_provider ($check_model), up to $rounds round(s)?" "yes"; then
+        return 0
+    fi
+
+    local context_images=()
+    local img
+    if [[ ${#MODE_UPLOADS[@]} -gt 0 ]]; then
+        while IFS= read -r img; do
+            [[ -n "$img" ]] && context_images+=("$img")
+        done < <(get_context_images)
+    fi
+
+    refine_loop "$final_prompt" "$MODE_LAST_OUTPUT_FILE" "$gen_provider" "$gen_model" \
+        "$check_provider" "$check_model" "$rounds" "$MODE_CHECK_INSTRUCT" "${context_images[@]}" || return $?
+
+    echo ""
+    success "Refinement complete! Final output: $MODE_LAST_OUTPUT_FILE"
 }
 
 # ============================================================================
@@ -2200,7 +2249,7 @@ cmd_status_overview() {
     echo "Recent Activity:"
     if [[ -d "$workspace/outputs" ]]; then
         local recent
-        recent=$(find "$workspace/outputs" -name "*.md" ! -name "*.feedback.md" -type f 2>/dev/null | sort -r | head -3)
+        recent=$(find "$workspace/outputs" -name "*.md" ! -name "*.feedback.md" ! -name "*.iter*.md" -type f 2>/dev/null | sort -r | head -3)
         if [[ -n "$recent" ]]; then
             echo "$recent" | while read -r file; do
                 local basename=$(basename "$file")
@@ -2430,7 +2479,10 @@ cmd_quick() {
     fi
 
     # Generate
-    cmd_generate "$task_name"
+    if ! cmd_generate "$task_name"; then
+        rm -f "$task_file"
+        return 1
+    fi
 
     # Auto-verify if enabled
     if [[ "$auto_verify" == "true" ]]; then
@@ -2544,7 +2596,7 @@ $requirements"
             ensure_dir "$tasks_dir"
             echo "$full_prompt" > "$tasks_dir/${task_name}.prompt.md"
             config_set current_task "$task_name"
-            cmd_refine "$task_name" 3
+            cmd_refine "$task_name"
             rm -f "$tasks_dir/${task_name}.prompt.md"
             ;;
     esac
@@ -2570,7 +2622,7 @@ cmd_improve() {
     output_dir="$workspace/outputs"
 
     local latest
-    latest=$(find "$output_dir" -name "*.md" -type f ! -name "*.feedback.md" 2>/dev/null | sort -r | head -1)
+    latest=$(find "$output_dir" -name "*.md" -type f ! -name "*.feedback.md" ! -name "*.iter*.md" 2>/dev/null | sort -r | head -1)
 
     if [[ -z "$latest" ]]; then
         err "No previous output found to improve"
@@ -3178,34 +3230,41 @@ cmd_doctor() {
     success "Health check complete"
 }
 
-# Helper: copy the latest output file to the --output destination.
+# Helper: copy this run's output file to the --output destination.
 # Called both on success and on failure/timeout so partial output is preserved.
 _headless_copy_output() {
     local output="$1"
     [[ -z "$output" ]] && return 0
 
-    local workspace output_dir latest
-    workspace="$(get_workspace)"
-    output_dir="$workspace/outputs"
-    latest=$(find "$output_dir" -name "*.md" ! -name "*.feedback.md" -type f 2>/dev/null | sort -r | head -1)
-    if [[ -n "$latest" ]]; then
-        cp "$latest" "$output"
-        msg "Output copied to: $output"
-        return 0
-    else
-        err "headless: no output file found to copy"
+    # Only the file this run wrote: never an older one from the workspace
+    if [[ -z "${MODE_LAST_OUTPUT_FILE:-}" || ! -f "$MODE_LAST_OUTPUT_FILE" ]]; then
+        err "headless: this run produced no output to copy"
         return 1
     fi
+    if ! cp "$MODE_LAST_OUTPUT_FILE" "$output"; then
+        err "headless: could not write $output"
+        return 1
+    fi
+    msg "Output copied to: $output"
 }
 
 # Headless (non-interactive) command handler for bot/CI use
 cmd_headless() {
     local mode="" prompt="" instruct="" model="" provider="" model_name=""
-    local verifier="" check_instruct="" context="" output=""
+    local verifier="" check_instruct="" context="" output="" iterations=""
     local timeout_secs="${AIWB_HEADLESS_TIMEOUT}"
 
     # Parse flags
     while [[ $# -gt 0 ]]; do
+        # every known flag takes a value; without one "shift 2" never advances
+        case "$1" in
+            --mode|--prompt|--instruct|--model|--provider|--model-name|--verifier|--iterations|--check-instruct|--context|--output|--timeout)
+                if [[ $# -lt 2 ]]; then
+                    err "headless: $1 needs a value"
+                    return 1
+                fi
+                ;;
+        esac
         case "$1" in
             --mode)       mode="$2";          shift 2 ;;
             --prompt)     prompt="$2";        shift 2 ;;
@@ -3214,6 +3273,7 @@ cmd_headless() {
             --provider)   provider="$2";      shift 2 ;;
             --model-name) model_name="$2";    shift 2 ;;
             --verifier)   verifier="$2";      shift 2 ;;
+            --iterations) iterations="$2";    shift 2 ;;
             --check-instruct) check_instruct="$2"; shift 2 ;;
             --context)    context="$2";       shift 2 ;;
             --output)     output="$2";        shift 2 ;;
@@ -3244,15 +3304,39 @@ cmd_headless() {
     MODE_CHECK_PROVIDER=""
     MODE_CHECK_MODEL=""
     MODE_CHECK_INSTRUCT=""
+    MODE_ITERATIONS=""
+    MODE_LAST_OUTPUT_FILE=""
+
+    if [[ -n "$iterations" ]]; then
+        if [[ ! "$iterations" =~ ^[0-9]+$ ]]; then
+            err "headless: --iterations must be a number (0 = no verification)"
+            return 1
+        fi
+        MODE_ITERATIONS="$iterations"
+    fi
 
     [[ -n "$provider" ]]       && MODE_MODEL_PROVIDER="$provider"
     [[ -n "$model_name" ]]     && MODE_MODEL_NAME="$model_name"
-    # --model is shorthand for provider/name in "provider:name" form
-    if [[ -n "$model" && "$model" == *:* ]]; then
-        MODE_MODEL_PROVIDER="${model%%:*}"
-        MODE_MODEL_NAME="${model##*:}"
-    elif [[ -n "$model" ]]; then
-        MODE_MODEL_NAME="$model"
+    # --model is shorthand for provider/name in "provider:name" form. The name
+    # may hold a colon itself (ollama tags such as llama3.2:latest)
+    case "$model" in
+        "") ;;
+        gemini:*|claude:*|openai:*|groq:*|xai:*|ollama:*)
+            MODE_MODEL_PROVIDER="${model%%:*}"
+            MODE_MODEL_NAME="${model#*:}"
+            ;;
+        *) MODE_MODEL_NAME="$model" ;;
+    esac
+
+    # Only one half given: take the other from the config
+    if [[ -n "$MODE_MODEL_NAME" && -z "$MODE_MODEL_PROVIDER" ]]; then
+        MODE_MODEL_PROVIDER="$(config_get model_provider gemini)"
+    elif [[ -n "$MODE_MODEL_PROVIDER" && -z "$MODE_MODEL_NAME" ]]; then
+        if [[ "$MODE_MODEL_PROVIDER" == "$(config_get model_provider)" ]]; then
+            MODE_MODEL_NAME="$(config_get model_name)"
+        else
+            MODE_MODEL_NAME="$(get_default_model "$MODE_MODEL_PROVIDER")"
+        fi
     fi
 
     if [[ -n "$prompt" ]]; then
@@ -3265,28 +3349,54 @@ cmd_headless() {
         MODE_INSTRUCT_FILE="$instruct"
     fi
 
-    [[ -n "$check_instruct" ]] && MODE_CHECK_INSTRUCT="$check_instruct"
-    if [[ -n "$verifier" && "$verifier" == *:* ]]; then
-        MODE_CHECK_PROVIDER="${verifier%%:*}"
-        MODE_CHECK_MODEL="${verifier##*:}"
-    fi
-
-    # Add context file/dir to uploads if provided
-    if [[ -n "$context" ]]; then
-        if [[ -e "$context" ]]; then
-            mode_add_file "$context"
+    # --check-instruct takes a file; other values are used as the text itself
+    if [[ -n "$check_instruct" ]]; then
+        if [[ -f "$check_instruct" ]]; then
+            MODE_CHECK_INSTRUCT=$(cat "$check_instruct")
         else
-            err "headless: context path not found: $context"
-            return 1
+            warn "headless: --check-instruct is not a file, using it as text"
+            MODE_CHECK_INSTRUCT="$check_instruct"
         fi
+    fi
+    set_verifier_from_spec "$verifier"
+
+    # Add context files/dirs to uploads: one path, or a comma-separated list.
+    # Fail before any paid call if one cannot be used
+    if [[ -n "$context" ]]; then
+        local context_items=() item
+        if [[ -e "$context" ]]; then
+            context_items=("$context")
+        else
+            IFS=',' read -r -a context_items <<< "$context"
+        fi
+        for item in "${context_items[@]}"; do
+            item="${item#"${item%%[![:space:]]*}"}"
+            item="${item%"${item##*[![:space:]]}"}"
+            [[ -z "$item" ]] && continue
+            if [[ ! -e "$item" ]]; then
+                err "headless: context path not found: $item"
+                return 1
+            fi
+            if ! add_to_context "$item"; then
+                err "headless: context path cannot be used: $item"
+                return 1
+            fi
+        done
     fi
 
     # --- Start watchdog timer for headless timeout ---
     local _watchdog_pid=""
+    AIWB_DEADLINE=""
     if [[ -n "$timeout_secs" ]] && [[ "$timeout_secs" -gt 0 ]] 2>/dev/null; then
         debug "headless: pipeline timeout set to ${timeout_secs}s"
+        AIWB_DEADLINE=$((SECONDS + timeout_secs))
         (
-            sleep "$timeout_secs" 2>/dev/null
+            # The sleep must not hold the caller's pipes open (a program that
+            # captures our output would wait for the whole timeout), and it
+            # has to go when the watchdog is cancelled
+            sleep "$timeout_secs" >/dev/null 2>&1 &
+            trap 'kill $! 2>/dev/null; exit 0' TERM
+            wait $!
             # Time's up — try to save whatever output exists, then signal parent
             warn "headless: pipeline timed out after ${timeout_secs}s"
             kill -USR1 $$ 2>/dev/null || true
@@ -3312,14 +3422,27 @@ cmd_headless() {
         wait "$_watchdog_pid" 2>/dev/null || true
     fi
 
+    local truncated=false
+    [[ -n "${MODE_LAST_OUTPUT_FILE:-}" && -f "$MODE_LAST_OUTPUT_FILE.truncated" ]] && truncated=true
+
     # Copy output to --output path if requested.
     # Always attempt this — even if mode_run failed (e.g. verifier timed out),
     # the generator output may already be saved. Partial success > no output.
     if [[ -n "$output" ]]; then
         if ! _headless_copy_output "$output"; then
             [[ $run_exit -eq 0 ]] && run_exit=1
+        elif [[ "$truncated" == "true" ]]; then
+            mark_truncation "$output" true
+        else
+            mark_truncation "$output" false
         fi
     fi
+
+    if [[ "$truncated" == "true" && $run_exit -eq 0 ]]; then
+        warn "headless: the output is incomplete (cut off at the token limit)"
+        run_exit=$AIWB_EXIT_TRUNCATED
+    fi
+    [[ -n "${AIWB_TRUNCATION_FILE:-}" ]] && rm -f "$AIWB_TRUNCATION_FILE"
 
     return $run_exit
 }

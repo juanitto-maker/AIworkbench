@@ -19,7 +19,7 @@ get_github_token() {
 
     # Source env file if exists
     if [[ -f "$env_file" ]]; then
-        source "$env_file"
+        load_env_file "$env_file"
     fi
 
     # Check multiple sources for token
@@ -42,8 +42,13 @@ set_github_token() {
     local env_file
     env_file="$(get_env_file)"
 
+    token="${token//[$'\t\r\n ']/}"
     if [[ -z "$token" ]]; then
         err "GitHub token cannot be empty"
+        return 1
+    fi
+    if ! valid_key_chars "$token"; then
+        err "That does not look like a GitHub token (unexpected characters), not saved"
         return 1
     fi
 
@@ -105,12 +110,14 @@ github_api() {
     fi
 
     local url="${GITHUB_API_ENDPOINT}${endpoint}"
+    local header_file
+    header_file="$(secret_header_file "Authorization: Bearer $token")"
     local curl_args=(
         -sS
         --max-time 30
         --connect-timeout "$AIWB_API_CONNECT_TIMEOUT"
         -H "Accept: application/vnd.github+json"
-        -H "Authorization: Bearer $token"
+        -H @"$header_file"
         -H "X-GitHub-Api-Version: 2022-11-28"
         -X "$method"
     )
@@ -124,7 +131,7 @@ github_api() {
 
     http_code=$(curl "${curl_args[@]}" -w "%{http_code}" -o "$tmp_file" "$url")
     response=$(cat "$tmp_file")
-    rm -f "$tmp_file"
+    rm -f "$tmp_file" "$header_file"
 
     # Check for errors
     if [[ "$http_code" -ge $AIWB_HTTP_ERROR_THRESHOLD ]]; then

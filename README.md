@@ -116,7 +116,7 @@ aiwb keys
 
 When using Claude Code or similar AI assistants with this codebase:
 
-**IMPORTANT:** Read `context/docs/CLAUDE_QUICK_REF.md` before starting work.
+**IMPORTANT:** Read `Context/Docs/CLAUDE_QUICK_REF.md` before starting work.
 
 This ensures efficient context loading and preserves rate limits by instructing the AI to:
 - Load only 1-3 files initially
@@ -125,7 +125,21 @@ This ensures efficient context loading and preserves rate limits by instructing 
 - Ask before loading additional dependencies
 
 **Quick start:** Begin your session with:
-Read context/docs/CLAUDE_QUICK_REF.md first, then [your task]
+Read Context/Docs/CLAUDE_QUICK_REF.md first, then [your task]
+
+---
+
+## 🔌 Headless / Clide
+
+Other programs (Clide's `aiwb_manager` skill, scripts, CI) can run AIWB without menus:
+
+```bash
+aiwb headless --mode make --prompt "..." --model gemini:gemini-2.5-flash --verifier auto --output result.md
+```
+
+With a verifier it reviews and revises (up to 2 rounds, `--iterations N` to change it, so more model calls per run). Exit code 3 means the output is there but was cut off at the token limit. A headless-only install does not need gum: add `bash -s -- --headless` to the install line.
+
+Full reference: [docs/BACKEND_MODE.md](docs/BACKEND_MODE.md).
 
 ---
 

@@ -311,6 +311,7 @@ Return the complete modified file content now:"
 
     # Call AI
     local response
+    truncation_reset
     response=$(call_api "$prompt" "$provider" "$model")
     local exit_code=$?
 
@@ -318,6 +319,12 @@ Return the complete modified file content now:"
 
     if [[ $exit_code -ne 0 ]]; then
         err "AI request failed"
+        return 1
+    fi
+
+    # Never write half a file over a whole one
+    if truncation_seen; then
+        err "The answer was cut off, so $file_path was not changed"
         return 1
     fi
 
@@ -376,6 +383,7 @@ Return the complete file content now:"
 
     # Call AI
     local response
+    truncation_reset
     response=$(call_api "$prompt" "$provider" "$model")
     local exit_code=$?
 
@@ -383,6 +391,12 @@ Return the complete file content now:"
 
     if [[ $exit_code -ne 0 ]]; then
         err "AI request failed"
+        return 1
+    fi
+
+    # Never write half a file over a whole one
+    if truncation_seen; then
+        err "The answer was cut off, so $file_path was not changed"
         return 1
     fi
 

@@ -3,6 +3,9 @@
 
 # Setup: Source the libraries before each test
 setup() {
+    # get_default_model looks at the user's config: keep that out of the tests
+    export HOME="$BATS_TEST_TMPDIR"
+    unset AIWB_HOME
     source "${BATS_TEST_DIRNAME}/../lib/common.sh"
     source "${BATS_TEST_DIRNAME}/../lib/config.sh"
 }
@@ -98,19 +101,19 @@ setup() {
 @test "get_default_model returns valid model for gemini" {
     run get_default_model "gemini"
     [ "$status" -eq 0 ]
-    [ "$output" = "2.5-flash" ]
+    [ "$output" = "gemini-2.5-flash" ]
 }
 
 @test "get_default_model returns valid model for claude" {
     run get_default_model "claude"
     [ "$status" -eq 0 ]
-    [ "$output" = "haiku-4-5-20251001" ]
+    [ "$output" = "claude-haiku-4-5-20251001" ]
 }
 
 @test "get_default_model returns valid model for openai" {
     run get_default_model "openai"
     [ "$status" -eq 0 ]
-    [ "$output" = "gpt-4o-mini-2024-07-18" ]
+    [ "$output" = "gpt-4.1-mini" ]
 }
 
 @test "get_available_models returns non-empty list for gemini" {
