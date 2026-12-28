@@ -554,7 +554,8 @@ YOUR TASK: Provide a comprehensive ${mode} output that:
 
     echo "" >&2
     echo -e "${YELLOW}🧠 Aggregating with ${SWARM_AGGREGATOR_PROVIDER}...${RESET}" >&2
-    local final_output=$(call_api "$aggregation_prompt" "$SWARM_AGGREGATOR_PROVIDER" "$SWARM_AGGREGATOR_MODEL")
+    local final_output
+    final_output=$(call_api "$aggregation_prompt" "$SWARM_AGGREGATOR_PROVIDER" "$SWARM_AGGREGATOR_MODEL") || return 1
 
     echo "" >&2
     echo -e "${GREEN}✓ Phase 2 complete: Results aggregated${RESET}" >&2

@@ -666,11 +666,9 @@ call_claude() {
         --arg model "$model" \
         --rawfile content "$prompt_file" \
         --argjson max "$max_tokens" \
-        --argjson temp "$temperature" \
         '{
             model: $model,
             max_tokens: $max,
-            temperature: $temp,
             messages: [{role: "user", content: $content}]
         }')
     rm -f "$prompt_file"
@@ -812,11 +810,9 @@ call_claude_vision() {
         --arg model "$model" \
         --argjson content "$content_json" \
         --argjson max "$max_tokens" \
-        --argjson temp "$temperature" \
         '{
             model: $model,
             max_tokens: $max,
-            temperature: $temp,
             messages: [{role: "user", content: $content}]
         }')
 

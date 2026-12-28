@@ -27,7 +27,7 @@ _aiwb() {
             ;;
         --model)
             # Could query available models dynamically
-            COMPREPLY=( $(compgen -W "gemini-2.5-flash gemini-2.5-flash-lite gemini-2.5-pro claude-haiku-4-5-20251001 claude-sonnet-4-5-20250929 claude-opus-4-1-20250805 gpt-4.1-mini gpt-4.1-2025-04-14 o3-mini o3 grok-4 grok-3 grok-code-fast-1 llama-4-scout llama-4-maverick" -- ${cur}) )
+            COMPREPLY=( $(compgen -W "gemini-2.5-flash gemini-2.5-flash-lite gemini-2.5-pro claude-haiku-4-5-20251001 claude-sonnet-4-6 gpt-4.1-mini gpt-4.1-2025-04-14 o3-mini o3 grok-4 grok-3 grok-code-fast-1 llama-4-scout llama-4-maverick" -- ${cur}) )
             return 0
             ;;
         generate|estimate|verify|refine)
